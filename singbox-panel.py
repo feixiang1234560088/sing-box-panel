@@ -3790,14 +3790,12 @@ details[open] summary::before{transform:rotate(90deg)}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.8);
  display:none;align-items:flex-start;justify-content:center;
  padding:4vh 20px 20px;z-index:99;overscroll-behavior:contain}
-.modal.show{display:flex;animation:fade .18s ease}
-@keyframes fade{from{opacity:0}to{opacity:1}}
+.modal.show{display:flex}
 .mbox{background:var(--card);border:1px solid var(--line2);border-radius:16px;
  padding:22px 24px;max-width:560px;width:100%;max-height:92vh;overflow-y:auto;
  box-shadow:var(--sh);overscroll-behavior:contain;scrollbar-gutter:stable}
-.modal.show .mbox{animation:pop .16s ease-out}
 .mbox.wide{max-width:780px}
-@keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+body.mopen .topbar{backdrop-filter:none}
 .mbox h2{font-size:16.5px;font-weight:650;margin-bottom:4px}
 .toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);
  background:var(--card2);border:1px solid var(--line2);padding:11px 20px;
@@ -4050,13 +4048,19 @@ function nodeModal(title,protoSel,nameVal,saveBtn){
   <div class="acts">${saveBtn}<button class="btn2" onclick="closeM()">取消</button></div>`}
 function mtab(t){document.querySelectorAll('.mtab').forEach(e=>e.classList.toggle('active',e.dataset.t===t));
  document.querySelectorAll('[id^="mt-"]').forEach(e=>e.style.display=e.id==='mt-'+t?'block':'none')}
-async function fillNode(proto,gv,uri){const spec=PROTOS[proto];
+async function ensureCerts(spec){
  const needC=spec.needs_cert||(spec.fields||[]).some(f=>f.t==='cert'||f.t==='cert_opt');
- if(needC&&!CERTS.length){const cr=await api('/certs');CERTS=cr.certs||[]}
+ if(needC&&!CERTS.length){const cr=await api('/certs');CERTS=cr.certs||[]}}
+function buildNodeBody(proto,gv,uri){const spec=PROTOS[proto];
  const sf=(spec.fields||[]).filter(f=>f.k!=='name');
- $('fs').innerHTML=sf.map(f=>fld(f,gv(f))).join('');
- $('fa').innerHTML=advHTML(spec,gv);
- $('furi').innerHTML=uri?`<label style="margin-top:14px">当前分享链接 <span class="hint">点击复制</span></label><div class="uri" onclick="cp(this.textContent)">${esc(uri)}</div>`:'';
+ return {
+  fs:sf.map(f=>fld(f,gv(f))).join(''),
+  fa:advHTML(spec,gv),
+  furi:uri?`<label style="margin-top:14px">当前分享链接 <span class="hint">点击复制</span></label><div class="uri" onclick="cp(this.textContent)">${esc(uri)}</div>`:''}}
+async function fillNode(proto,gv,uri){const spec=PROTOS[proto];
+ await ensureCerts(spec);
+ const b=buildNodeBody(proto,gv,uri);
+ $('fs').innerHTML=b.fs;$('fa').innerHTML=b.fa;$('furi').innerHTML=b.furi;
  bindDynamicFields(proto)}
 function bindDynamicFields(proto){
  const cm=$('f-camo_mode');
@@ -4072,21 +4076,34 @@ function bindDynamicFields(proto){
    const mx=$('f-mux');if(mx){mx.disabled=vis;if(vis)mx.checked=false}};
   fl.onchange=sync;sync()}
 }
-async function newNode(){const opts=Object.entries(PROTOS).map(([k,v])=>`<option value="${k}">${esc(v.label)}</option>`).join('');
- openM(nodeModal('添加节点',`<label>协议</label><select id="proto" onchange="renderF()">${opts}</select>`,'',`<button onclick="saveNode(this)">创建</button>`),1);renderF()}
+async function newNode(){const ks=Object.keys(PROTOS),p0=ks[0],spec=PROTOS[p0];
+ const opts=Object.entries(PROTOS).map(([k,v])=>`<option value="${k}">${esc(v.label)}</option>`).join('');
+ const [a]=await Promise.all([api('/autofill'),ensureCerts(spec)]);
+ const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
+ const nameVal=(spec.fields.find(f=>f.k==='name')||{}).d||'';
+ const b=buildNodeBody(p0,gv,'');
+ openM(`<h2>添加节点</h2>
+  <div class="f2"><div><label>协议</label><select id="proto" onchange="renderF()">${opts}</select></div><div><label>节点名称</label><input id="f-name" value="${esc(nameVal)}"></div></div>
+  <div id="fs">${b.fs}</div><div id="fa">${b.fa}</div><div id="furi"></div>
+  <div class="acts"><button onclick="saveNode(this)">创建</button><button class="btn2" onclick="closeM()">取消</button></div>`,1);
+ bindDynamicFields(p0)}
 async function renderF(){const p=$('proto').value,spec=PROTOS[p];
- const a=await api('/autofill');const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
+ const [a]=await Promise.all([api('/autofill'),ensureCerts(spec)]);
+ const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
  $('f-name').value=(spec.fields.find(f=>f.k==='name')||{}).d||'';
  await fillNode(p,gv,'')}
 async function editNode(t0){const t=decodeURIComponent(t0);
  const d=await api('/inbound-detail/'+encodeURIComponent(t));
  if(!d.ok)return msg(d.msg||'读取失败');
  const spec=PROTOS[d.proto];if(!spec)return msg('未知协议');
- openM(nodeModal(`编辑节点`,`<label>协议 <span class="hint">不可更改</span></label><input value="${esc(spec.label)}" disabled>`,d.name,
-  `<button onclick="saveEdit(this,'${encodeURIComponent(t)}','${d.proto}')">保存</button>`),1);
+ await ensureCerts(spec);
  const gv=f=>d.fields[f.k]!==undefined?String(d.fields[f.k]):(f.d||'');
- const nodes=await api('/inbounds');const n=nodes.find(x=>x.tag===t)||{};
- await fillNode(d.proto,gv,n.uri||'')}
+ const b=buildNodeBody(d.proto,gv,d.uri||'');
+ openM(`<h2>编辑节点</h2>
+  <div class="f2"><div><label>协议 <span class="hint">不可更改</span></label><input value="${esc(spec.label)}" disabled></div><div><label>节点名称</label><input id="f-name" value="${esc(d.name)}"></div></div>
+  <div id="fs">${b.fs}</div><div id="fa">${b.fa}</div><div id="furi">${b.furi}</div>
+  <div class="acts"><button onclick="saveEdit(this,'${encodeURIComponent(t)}','${d.proto}')">保存</button><button class="btn2" onclick="closeM()">取消</button></div>`,1);
+ bindDynamicFields(d.proto)}
 function fld(f,v){v=v===undefined?'':String(v);
  const h=f.h?`<span class="hint">${esc(f.h)}</span>`:'';
  if(f.t==='bool')return `<div><label class="chk"><input type="checkbox" id="f-${f.k}" ${v==='1'?'checked':''}><span>${esc(f.l)}</span>${f.h?`<i>${esc(f.h)}</i>`:''}</label></div>`;
@@ -4929,7 +4946,8 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "tag": t, "proto": proto,
                                         "fields": fields,
                                         "port": ib.get("listen_port") or "",
-                                        "name": info.get("name", t)})
+                                        "name": info.get("name", t),
+                                        "uri": info.get("uri", "")})
             if p == "/api/dashboard":
                 return self._send(200, api_dashboard())
             if p == "/api/route":

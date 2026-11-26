@@ -955,7 +955,6 @@ panel_menu() {
   3) 设置访问路径 (防扫描)
   4) 重置登录用户名和密码
   ─────────────────────────
-  ─────────────────────────
   5) 安装 / 重装面板
   6) 重启面板
   7) 停止并卸载面板
@@ -1045,6 +1044,10 @@ do_uninstall() {
     fi
 
     rm -rf "$SB_DIR" "$SB_ETC" /usr/local/bin/s /etc/sysctl.d/99-singbox.conf
+    if [[ -f /etc/nginx/conf.d/singbox-camo.conf ]]; then
+        rm -f /etc/nginx/conf.d/singbox-camo.conf
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
+    fi
     sysctl --system >/dev/null 2>&1
 
     if [[ -d "$HOME/.acme.sh" ]]; then

@@ -15,7 +15,8 @@ echo "  - /usr/local/sing-box/  (程序)"
 echo "  - /etc/sing-box/        (配置 / 节点 / 证书)"
 echo "  - /usr/local/bin/s      (快捷命令)"
 echo "  - /etc/sysctl.d/99-singbox.conf (BBR 调优)"
-echo "  - 端口跳跃 iptables 规则"
+echo "  - /etc/nginx/conf.d/singbox-camo.conf (伪装网站 nginx 配置)"
+echo "  - 端口跳跃与流量统计 iptables 规则"
 echo
 read -rp "$(echo -e "${RED}确认卸载? 输入 yes: ${NC}")" c
 [[ "$c" != "yes" ]] && { echo "已取消"; exit 0; }
@@ -35,6 +36,16 @@ systemctl daemon-reload
 systemctl reset-failed >/dev/null 2>&1
 ok "服务已停止并移除"
 
+# 清理流量统计链
+for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null 2>&1 || continue
+    for pair in SBP_IN:INPUT SBP_OUT:OUTPUT; do
+        ch=${pair%%:*}; hook=${pair##*:}
+        while "$ipt" -w -D "$hook" -j "$ch" 2>/dev/null; do :; done
+        "$ipt" -w -F "$ch" 2>/dev/null; "$ipt" -w -X "$ch" 2>/dev/null
+    done
+done
+
 # 清理端口跳跃规则
 n=0
 while iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep -qE 'DNAT.*udp dpts:'; do
@@ -50,6 +61,10 @@ rm -rf /usr/local/sing-box
 rm -rf /etc/sing-box
 rm -f /usr/local/bin/s
 rm -f /etc/sysctl.d/99-singbox.conf
+if [[ -f /etc/nginx/conf.d/singbox-camo.conf ]]; then
+    rm -f /etc/nginx/conf.d/singbox-camo.conf
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
+fi
 sysctl --system >/dev/null 2>&1
 ok "文件已删除"
 

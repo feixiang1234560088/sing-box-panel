@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 sing-box 轻量 Web 面板  (纯标准库，无第三方依赖)
-功能: 建节点(7种协议) / 出站管理 / 节点绑定出站 / 分享链接 / 订阅
+功能: 全协议节点管理 / 伪装网站(Reality+Hysteria2共用) / 出站管理 / 精确流量统计 / 订阅
 """
 import base64
 import gzip
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -25,10 +26,13 @@ CERT_DIR = f"{SB_ETC}/cert"
 PANEL_CFG = f"{SB_ETC}/panel.json"
 SUB_DIR = f"{SB_ETC}/sub"
 META_FILE = f"{SB_ETC}/nodemeta.json"   # tag -> 分享链接/展示信息
+CAMO_DIR = f"{SB_ETC}/www"              # 本地伪装网站目录（Reality + Hysteria2 共用）
+NGINX_CAMO_CONF = "/etc/nginx/conf.d/singbox-camo.conf"
 
 LOCK = threading.Lock()
 SESSIONS = {}
 SESSION_TTL = 8 * 3600
+LOGIN_FAILS = {}   # ip -> [count, unlock_ts]
 
 # ════════════════════════════════════════════
 # 工具
@@ -708,19 +712,15 @@ def _wait_active(unit, timeout=12):
 def apply_config(new_cfg):
     """校验并写入，失败自动回滚。
 
-    写入前统一做两件事：把用户表同步进各节点的 users，确保流量统计用的
-    Clash API 存在。放在这里而不是各个接口里，任何改配置的路径都不会漏掉。"""
+    写入前统一清理孤儿路由规则并确保流量统计用的 Clash API 存在。"""
     try:
         n = prune_orphan_rules(new_cfg)
         if n:
             print(f"[config] 清理 {n} 条孤儿/重复路由规则", file=sys.stderr)
     except Exception:
         pass
-    managed = sync_users(new_cfg)
     ensure_clash_api(new_cfg)
     okk, msg = _apply_config(new_cfg)
-    if okk:
-        _save_managed(managed)                 # 只有真正生效才记账，回滚时保持旧记录
     # sing-box 的报错带终端颜色码，显示到网页上是乱码
     return okk, re.sub(r"\x1b\[[0-9;]*m", "", msg) if isinstance(msg, str) else msg
 
@@ -763,7 +763,291 @@ def b64(s):
 
 
 # ════════════════════════════════════════════
-# 协议定义 —— 表单字段 + inbound + 分享链接
+# 伪装网站（Reality + Hysteria2 共用）
+# ════════════════════════════════════════════
+CAMO_TEMPLATES = {
+    "blog": {
+        "label": "个人技术博客（简洁极客风）",
+        "title": "DevNotes — Systems & Infrastructure",
+        "subtitle": "Notes on Linux networking, distributed systems, and reliable engineering.",
+        "nav": [("Articles", "#articles"), ("Projects", "#projects"), ("About", "/about.html")],
+        "hero_h": "Engineering notes on performance & reliability.",
+        "hero_p": "Occasional essays about kernel networking, storage engines, observability, and building maintainable services.",
+        "cards": [
+            ("Understanding Linux Socket Buffers & BBR", "2026-10-14 · Networking",
+             "A practical look at tcp_rmem, fq pacing, and avoiding bufferbloat on high-BDP paths."),
+            ("Zero-Downtime TLS Certificate Rotation", "2026-09-28 · Security",
+             "How modern HTTP/2 and HTTP/3 servers reload ECDSA chains without dropping live connections."),
+            ("Minimalist Observability Without Heavy Agents", "2026-08-19 · Operations",
+             "Collecting /proc metrics and Netfilter byte counters with negligible CPU overhead."),
+        ],
+    },
+    "cloud": {
+        "label": "云服务 / SaaS 主页（企业官网风）",
+        "title": "Northstar Edge — Global Static Delivery",
+        "subtitle": "Fast, predictable edge hosting for static applications and documentation.",
+        "nav": [("Platform", "#articles"), ("Status", "#projects"), ("Company", "/about.html")],
+        "hero_h": "Predictable edge infrastructure for modern web teams.",
+        "hero_p": "Deploy static assets, API gateways, and documentation globally with TLS 1.3 and HTTP/3 enabled by default.",
+        "cards": [
+            ("TLS 1.3 & HTTP/3 Everywhere", "Core Platform",
+             "Automatic ECDSA certificates with strict cipher suites and 0-RTT protection across all edge PoPs."),
+            ("99.98% Regional Availability", "Reliability",
+             "Multi-homed upstream routing with automated health checks and graceful failover."),
+            ("Simple Configuration", "Developer Experience",
+             "Declarative routing rules, immutable deployments, and instant rollbacks."),
+        ],
+    },
+    "portfolio": {
+        "label": "个人作品集 / 简历主页",
+        "title": "Alex Chen — Software Engineer",
+        "subtitle": "Backend & systems engineer focusing on Go, Rust, and cloud-native tooling.",
+        "nav": [("Work", "#articles"), ("Writing", "#projects"), ("Contact", "/about.html")],
+        "hero_h": "Building quiet, dependable software.",
+        "hero_p": "I design networked services, CLI tools, and data pipelines. Currently exploring QUIC transport and WebAssembly runtimes.",
+        "cards": [
+            ("tinybench", "Rust · Open Source",
+             "A lightweight HTTP/1.1 & HTTP/2 latency benchmark tool with HDR histogram output."),
+            ("logtail-ui", "TypeScript · Tooling",
+             "Browser-based structured log viewer with instant regex filtering and zero backend state."),
+            ("netprobe", "Go · Networking",
+             "Active TLS handshake and ALPN diagnostics utility for operations teams."),
+        ],
+    },
+}
+
+
+def _render_camo_files(tpl_key, site_title="", domain=""):
+    tpl = CAMO_TEMPLATES.get(tpl_key) or CAMO_TEMPLATES["blog"]
+    title = (site_title or "").strip() or tpl["title"]
+    brand = title.split("—")[0].strip() or title
+    year = time.strftime("%Y")
+    nav_html = "".join(f'<a href="{href}">{lbl}</a>' for lbl, href in tpl["nav"])
+    cards_html = "".join(
+        f'<article class="card"><div class="meta">{meta_}</div><h3>{h}</h3><p>{desc}</p></article>'
+        for h, meta_, desc in tpl["cards"]
+    )
+    css = (
+        ":root{--bg:#f8fafc;--fg:#0f172a;--mut:#475569;--line:#e2e8f0;--card:#ffffff;--acc:#2563eb}"
+        "@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--fg:#e2e8f0;--mut:#94a3b8;--line:#1e293b;--card:#111827;--acc:#60a5fa}}"
+        "*{box-sizing:border-box;margin:0;padding:0}"
+        "body{font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--fg)}"
+        ".wrap{max-width:860px;margin:0 auto;padding:0 24px}"
+        "header{border-bottom:1px solid var(--line);padding:18px 0;margin-bottom:44px}"
+        "header .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px}"
+        ".brand{font-weight:700;font-size:17px;color:var(--fg);text-decoration:none}"
+        "nav{display:flex;gap:20px}nav a{color:var(--mut);text-decoration:none;font-size:14px}nav a:hover{color:var(--acc)}"
+        ".hero{margin-bottom:44px}.hero h1{font-size:32px;line-height:1.25;margin-bottom:12px;letter-spacing:-.02em}"
+        ".hero p{color:var(--mut);font-size:16.5px;max-width:640px}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin-bottom:52px}"
+        ".card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}"
+        ".meta{font-size:12px;color:var(--acc);margin-bottom:6px;font-weight:600}"
+        ".card h3{font-size:16px;margin-bottom:8px;line-height:1.35}.card p{color:var(--mut);font-size:14px}"
+        "footer{border-top:1px solid var(--line);padding:24px 0 40px;color:var(--mut);font-size:13px}"
+    )
+    index_html = (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>{title}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+        f'<link rel="stylesheet" href="/style.css"></head><body>'
+        f'<header><div class="wrap"><a class="brand" href="/">{brand}</a><nav>{nav_html}</nav></div></header>'
+        f'<main class="wrap"><section class="hero"><h1>{tpl["hero_h"]}</h1><p>{tpl["hero_p"]}</p></section>'
+        f'<section id="articles" class="grid">{cards_html}</section></main>'
+        f'<footer><div class="wrap">&copy; {year} {brand}'
+        + (f' &middot; {domain}' if domain else '')
+        + ' &middot; All rights reserved.</div></footer></body></html>\n'
+    )
+    about_html = (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>About — {brand}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+        f'<link rel="stylesheet" href="/style.css"></head><body>'
+        f'<header><div class="wrap"><a class="brand" href="/">{brand}</a><nav>{nav_html}</nav></div></header>'
+        f'<main class="wrap"><section class="hero"><h1>About {brand}</h1>'
+        f'<p>{tpl["subtitle"]}</p></section>'
+        f'<div class="card"><p>This site is statically generated and served over TLS 1.3. '
+        f'For inquiries, please reach out via the contact links listed in our public repositories.</p></div>'
+        f'</main><footer><div class="wrap">&copy; {year} {brand}</div></footer></body></html>\n'
+    )
+    favicon = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        '<rect width="32" height="32" rx="8" fill="#2563eb"/>'
+        '<path d="M9 16h14M16 9v14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>'
+    )
+    robots = "User-agent: *\nAllow: /\n"
+    return {
+        "index.html": index_html,
+        "about.html": about_html,
+        "style.css": css,
+        "favicon.svg": favicon,
+        "robots.txt": robots,
+    }
+
+
+def ensure_camo_files(tpl_key="blog", site_title="", domain="", overwrite=False):
+    os.makedirs(CAMO_DIR, exist_ok=True)
+    idx = f"{CAMO_DIR}/index.html"
+    if overwrite or not os.path.exists(idx):
+        for name, content in _render_camo_files(tpl_key, site_title, domain).items():
+            with open(f"{CAMO_DIR}/{name}", "w", encoding="utf-8") as fh:
+                fh.write(content)
+
+
+def get_camo_cfg():
+    pc = load_json(PANEL_CFG, {})
+    c = pc.get("camo") or {}
+    return {
+        "enabled": bool(c.get("enabled")),
+        "domain": c.get("domain", ""),
+        "https_port": int(c.get("https_port") or 8443),
+        "http_port": int(c.get("http_port") or 8088),
+        "template": c.get("template") or "blog",
+        "title": c.get("title") or "",
+        "dir": CAMO_DIR,
+    }
+
+
+def camo_status():
+    st = get_camo_cfg()
+    st["templates"] = [{"k": k, "l": v["label"]} for k, v in CAMO_TEMPLATES.items()]
+    st["has_files"] = os.path.isfile(f"{CAMO_DIR}/index.html")
+    st["nginx_installed"] = sh("command -v nginx", 5)[0] == 0
+    st["nginx_active"] = (sh("systemctl is-active nginx", 5)[1].strip() == "active") if st["nginx_installed"] else False
+    st["https_ok"] = bool(st["enabled"] and st["domain"] and port_alive("127.0.0.1", st["https_port"], 2))
+    st["http_ok"] = bool(st["enabled"] and port_alive("127.0.0.1", st["http_port"], 2))
+    return st
+
+
+def _nginx_supports_http2_directive():
+    """nginx 1.25.1+ 推荐独立 `http2 on;`，老版本用 `listen ... ssl http2;`"""
+    _, out, err = sh("nginx -v 2>&1", 5)
+    m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", out + err)
+    if not m:
+        return False
+    ver = tuple(int(x) for x in m.groups())
+    return ver >= (1, 25, 1)
+
+
+def setup_camo_site(body):
+    """部署 / 更新本地伪装网站：
+    - 静态站点写入 /etc/sing-box/www（Hysteria2 直接以 file 模式使用，零额外开销）
+    - nginx 监听 127.0.0.1:https_port (TLS 1.3 + HTTP/2) 供 Reality 握手转发，
+      以及 127.0.0.1:http_port 供 Trojan/Hysteria2 反代回落；不占用公网 80/443，
+      与 acme.sh 和 sing-box 443 端口零冲突。"""
+    enabled = bool(body.get("enabled", True))
+    pc = load_json(PANEL_CFG, {})
+    if not enabled:
+        pc["camo"] = dict(pc.get("camo") or {}, enabled=False)
+        save_json(PANEL_CFG, pc)
+        if os.path.exists(NGINX_CAMO_CONF):
+            try:
+                os.remove(NGINX_CAMO_CONF)
+            except OSError:
+                pass
+            sh("nginx -t >/dev/null 2>&1 && systemctl reload nginx", 15)
+        return True, "已停用本地伪装网站（nginx 配置已移除）"
+
+    tpl = (body.get("template") or "blog").strip()
+    if tpl not in CAMO_TEMPLATES:
+        tpl = "blog"
+    title = (body.get("title") or "").strip()[:80]
+    domain = (body.get("domain") or "").strip()
+    try:
+        https_port = int(body.get("https_port") or 8443)
+        http_port = int(body.get("http_port") or 8088)
+    except (TypeError, ValueError):
+        return False, "端口必须是有效数字"
+    if not (1024 <= https_port <= 65535 and 1024 <= http_port <= 65535) or https_port == http_port:
+        return False, "本地 HTTPS / HTTP 端口需在 1024-65535 之间且互不相同"
+
+    # 1) 写入静态伪装站（无论是否配域名，Hysteria2 都能立即用）
+    custom_html = (body.get("custom_html") or "").strip()
+    ensure_camo_files(tpl, title, domain, overwrite=True)
+    if custom_html:
+        with open(f"{CAMO_DIR}/index.html", "w", encoding="utf-8") as fh:
+            fh.write(custom_html)
+    sh(f"chmod -R a+rX {CAMO_DIR}", 5)
+
+    # 2) 配置 nginx（Reality 需要真实 TLS 1.3 + HTTP/2 握手目标）
+    msg_extra = ""
+    if domain:
+        cert = f"{CERT_DIR}/{domain}/fullchain.pem"
+        key = f"{CERT_DIR}/{domain}/privkey.pem"
+        if not (os.path.exists(cert) and os.path.exists(key)):
+            return False, f"域名 {domain} 没有可用证书，请先到「证书」页申请"
+        if sh("command -v nginx", 5)[0] != 0:
+            c, _, e = sh("DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+                         "(DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nginx-light || "
+                         "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nginx)", 120)
+            if c != 0:
+                return False, f"自动安装 nginx 失败: {e[-200:]}"
+            # 首次由面板安装时改为单 worker，常驻内存压到 ~3MB
+            sh("sed -i 's/^worker_processes\\s\\+auto;/worker_processes 1;/' /etc/nginx/nginx.conf 2>/dev/null", 5)
+        # 避免 nginx 默认站点抢占 80 端口（影响 acme.sh 签发证书）
+        if os.path.islink("/etc/nginx/sites-enabled/default"):
+            try:
+                os.remove("/etc/nginx/sites-enabled/default")
+            except OSError:
+                pass
+        os.makedirs(os.path.dirname(NGINX_CAMO_CONF), exist_ok=True)
+        if _nginx_supports_http2_directive():
+            tls_listen = f"    listen 127.0.0.1:{https_port} ssl;\n    http2 on;"
+        else:
+            tls_listen = f"    listen 127.0.0.1:{https_port} ssl http2;"
+        conf = (
+            "# Auto-generated by sing-box panel (local camouflage site)\n"
+            "server {\n"
+            f"{tls_listen}\n"
+            f"    server_name {domain};\n"
+            f"    ssl_certificate {cert};\n"
+            f"    ssl_certificate_key {key};\n"
+            "    ssl_protocols TLSv1.3;\n"
+            "    ssl_prefer_server_ciphers off;\n"
+            "    server_tokens off;\n"
+            f"    root {CAMO_DIR};\n"
+            "    index index.html;\n"
+            "    access_log off;\n"
+            "    error_log /dev/null crit;\n"
+            "    location / { try_files $uri $uri/ =404; }\n"
+            "}\n"
+            "server {\n"
+            f"    listen 127.0.0.1:{http_port};\n"
+            f"    server_name {domain} _;\n"
+            "    server_tokens off;\n"
+            f"    root {CAMO_DIR};\n"
+            "    index index.html;\n"
+            "    access_log off;\n"
+            "    error_log /dev/null crit;\n"
+            "    location / { try_files $uri $uri/ =404; }\n"
+            "}\n"
+        )
+        with open(NGINX_CAMO_CONF, "w", encoding="utf-8") as fh:
+            fh.write(conf)
+        c, o, e = sh("nginx -t", 15)
+        if c != 0:
+            try:
+                os.remove(NGINX_CAMO_CONF)
+            except OSError:
+                pass
+            return False, f"nginx 配置校验失败:\n{(e or o)[-300:]}"
+        sh("systemctl enable nginx >/dev/null 2>&1; systemctl restart nginx", 20)
+        if not port_alive("127.0.0.1", https_port, 3):
+            return False, f"nginx 已启动但 127.0.0.1:{https_port} 未监听，请检查日志"
+        msg_extra = f"（Reality 本地 TLS1.3+H2 目标: 127.0.0.1:{https_port}，Hysteria2 共用静态目录）"
+    else:
+        msg_extra = "（未选证书域名：Hysteria2 可直接使用静态伪装站；若需 Reality 共用请选择证书域名）"
+
+    pc["camo"] = {
+        "enabled": True, "domain": domain,
+        "https_port": https_port, "http_port": http_port,
+        "template": tpl, "title": title,
+    }
+    save_json(PANEL_CFG, pc)
+    return True, "伪装网站已部署并生效" + msg_extra
+
+
+# ════════════════════════════════════════════
+# 协议定义 —— 覆盖 sing-box 全部入站协议 + 表单字段 + inbound + 分享链接
 # ════════════════════════════════════════════
 PROTOCOLS = {
     "hysteria2": {
@@ -781,9 +1065,9 @@ PROTOCOLS = {
             {"k": "down", "l": "下行带宽 Mbps (0=不限)", "t": "number", "d": "0"},
             {"k": "hop", "l": "端口跳跃 (如 20000-22000，留空不启用)", "t": "text", "d": ""},
             {"k": "masq_type", "l": "伪装方式", "t": "select",
-             "opts": ["内置页面(最快，不出网)", "反代网站(内容最真实)", "不伪装(返回404)"],
-             "d": "内置页面(最快，不出网)"},
-            {"k": "masq", "l": "反代目标 (仅「反代网站」时生效)", "t": "text",
+             "opts": ["本地伪装网站(推荐，与Reality共用)", "反代外部网站(内容真实)", "不伪装(返回404)"],
+             "d": "本地伪装网站(推荐，与Reality共用)"},
+            {"k": "masq", "l": "反代目标 (仅「反代外部网站」时生效)", "t": "text",
              "d": "https://www.bing.com"},
         ],
     },
@@ -793,7 +1077,10 @@ PROTOCOLS = {
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-reality"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
             {"k": "uuid", "l": "UUID", "t": "text", "auto": "uuid"},
-            {"k": "dest", "l": "偷取目标 (dest)", "t": "dest", "d": "www.nvidia.com"},
+            {"k": "camo_mode", "l": "伪装模式", "t": "select",
+             "opts": ["偷取外部网站 (免证书)", "本地伪装网站 (与Hysteria2共用)"],
+             "d": "偷取外部网站 (免证书)"},
+            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效)", "t": "dest", "d": "www.nvidia.com"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
             {"k": "flow", "l": "流控", "t": "select",
              "opts": ["xtls-rprx-vision (推荐，性能最好)", "无"],
@@ -803,12 +1090,21 @@ PROTOCOLS = {
              "d": "保持现有密钥（编辑时推荐）"},
             {"k": "sid_count", "l": "Short ID 数量 (多个更难被特征匹配)", "t": "select",
              "opts": ["8", "5", "3", "1"], "d": "8"},
-            {"k": "maxdiff", "l": "最大时间差 (防重放，0=关闭)", "t": "select",
-             "opts": ["0", "1m", "5m", "1h"], "d": "0"},
+            {"k": "maxdiff", "l": "最大时间差 (防重放攻击，推荐 1m)", "t": "select",
+             "opts": ["1m", "5m", "1h", "0"], "d": "1m"},
+        ],
+    },
+    "vless-tls": {
+        "label": "VLESS + TLS (真证书)", "needs_cert": True,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-vless-tls"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "uuid", "l": "UUID", "t": "text", "auto": "uuid"},
+            {"k": "cert", "l": "证书域名", "t": "cert"},
         ],
     },
     "anytls": {
-        "label": "AnyTLS", "needs_cert": True,
+        "label": "AnyTLS + TLS", "needs_cert": True,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-anytls"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
@@ -816,13 +1112,55 @@ PROTOCOLS = {
             {"k": "cert", "l": "证书域名", "t": "cert"},
         ],
     },
+    "anytls-reality": {
+        "label": "AnyTLS + Reality", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-anytls-reality"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
+            {"k": "camo_mode", "l": "伪装模式", "t": "select",
+             "opts": ["偷取外部网站 (免证书)", "本地伪装网站 (与Hysteria2共用)"],
+             "d": "偷取外部网站 (免证书)"},
+            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效)", "t": "dest", "d": "www.nvidia.com"},
+            {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
+            {"k": "regen", "l": "Reality 密钥", "t": "select",
+             "opts": ["保持现有密钥（编辑时推荐）", "重新生成密钥对"],
+             "d": "保持现有密钥（编辑时推荐）"},
+            {"k": "sid_count", "l": "Short ID 数量", "t": "select",
+             "opts": ["8", "5", "3", "1"], "d": "8"},
+            {"k": "maxdiff", "l": "最大时间差 (防重放攻击)", "t": "select",
+             "opts": ["1m", "5m", "1h", "0"], "d": "1m"},
+        ],
+    },
     "trojan": {
-        "label": "Trojan", "needs_cert": True,
+        "label": "Trojan + TLS", "needs_cert": True,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-trojan"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
             {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
             {"k": "cert", "l": "证书域名", "t": "cert"},
+            {"k": "use_fallback", "l": "回落到本地伪装网站 (抗主动探测)", "t": "bool", "d": "1",
+             "h": "启用本地伪装网站后，非 Trojan 流量自动回落显示正常网页"},
+        ],
+    },
+    "trojan-reality": {
+        "label": "Trojan + Reality", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-trojan-reality"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
+            {"k": "camo_mode", "l": "伪装模式", "t": "select",
+             "opts": ["偷取外部网站 (免证书)", "本地伪装网站 (与Hysteria2共用)"],
+             "d": "偷取外部网站 (免证书)"},
+            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效)", "t": "dest", "d": "www.nvidia.com"},
+            {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
+            {"k": "regen", "l": "Reality 密钥", "t": "select",
+             "opts": ["保持现有密钥（编辑时推荐）", "重新生成密钥对"],
+             "d": "保持现有密钥（编辑时推荐）"},
+            {"k": "sid_count", "l": "Short ID 数量", "t": "select",
+             "opts": ["8", "5", "3", "1"], "d": "8"},
+            {"k": "maxdiff", "l": "最大时间差 (防重放攻击)", "t": "select",
+             "opts": ["1m", "5m", "1h", "0"], "d": "1m"},
         ],
     },
     "tuic": {
@@ -839,32 +1177,26 @@ PROTOCOLS = {
         ],
     },
     "vmess": {
-        "label": "VMess + TLS", "needs_cert": True,
+        "label": "VMess (TLS / 可选无TLS)", "needs_cert": False,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-vmess"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
             {"k": "uuid", "l": "UUID", "t": "text", "auto": "uuid"},
-            {"k": "cert", "l": "证书域名", "t": "cert"},
+            {"k": "cert", "l": "证书域名 (留空=无TLS，适合反代/CDN)", "t": "cert_opt"},
+            {"k": "server", "l": "客户端连接地址 (无TLS时生效)", "t": "text", "auto": "ip"},
         ],
     },
-    "vless-tls": {
-        "label": "VLESS + TLS (真证书)", "needs_cert": True,
+    "shadowsocks": {
+        "label": "Shadowsocks 2022", "needs_cert": False,
         "fields": [
-            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-vless-tls"},
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-ss"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "uuid", "l": "UUID", "t": "text", "auto": "uuid"},
-            {"k": "cert", "l": "证书域名", "t": "cert"},
-        ],
-    },
-    "hysteria": {
-        "label": "Hysteria v1 (旧版)", "needs_cert": True,
-        "fields": [
-            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-hy1"},
-            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "authstr", "l": "认证字符串", "t": "text", "auto": "pass"},
-            {"k": "up", "l": "上行 Mbps", "t": "number", "d": "50"},
-            {"k": "down", "l": "下行 Mbps", "t": "number", "d": "200"},
-            {"k": "cert", "l": "证书域名", "t": "cert"},
+            {"k": "method", "l": "加密方式", "t": "select",
+             "opts": ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+                      "2022-blake3-chacha20-poly1305", "aes-128-gcm", "chacha20-ietf-poly1305"],
+             "d": "2022-blake3-aes-128-gcm"},
+            {"k": "password", "l": "密码", "t": "text", "auto": "sspass"},
+            {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
         ],
     },
     "shadowtls": {
@@ -888,14 +1220,37 @@ PROTOCOLS = {
             {"k": "cert", "l": "证书域名", "t": "cert"},
         ],
     },
+    "hysteria": {
+        "label": "Hysteria v1 (旧版)", "needs_cert": True,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-hy1"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "authstr", "l": "认证字符串", "t": "text", "auto": "pass"},
+            {"k": "up", "l": "上行 Mbps", "t": "number", "d": "50"},
+            {"k": "down", "l": "下行 Mbps", "t": "number", "d": "200"},
+            {"k": "cert", "l": "证书域名", "t": "cert"},
+        ],
+    },
     "snell": {
-        "label": "Snell v4", "needs_cert": False,
+        "label": "Snell (v5 / v6)", "needs_cert": False,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-snell"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "psk", "l": "PSK 密钥", "t": "text", "auto": "pass"},
-            {"k": "obfs", "l": "混淆", "t": "select", "opts": ["关闭", "http", "tls"], "d": "关闭"},
+            {"k": "ver", "l": "版本", "t": "select", "opts": ["6", "5"], "d": "6"},
+            {"k": "psk", "l": "PSK 密钥 (需至少 12 位)", "t": "text", "auto": "pass"},
+            {"k": "obfs", "l": "模式 / 混淆 (v6: default/unshaped；v5: none/http)", "t": "select",
+             "opts": ["default", "unshaped", "none", "http"], "d": "default"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
+        ],
+    },
+    "direct": {
+        "label": "Direct (端口转发)", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "转发-direct"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "network", "l": "监听网络", "t": "select", "opts": ["tcp+udp", "tcp", "udp"], "d": "tcp+udp"},
+            {"k": "override_address", "l": "转发目标地址 (留空不覆盖)", "t": "text", "d": ""},
+            {"k": "override_port", "l": "转发目标端口 (0=不覆盖)", "t": "number", "d": "0"},
         ],
     },
     "mixed": {
@@ -908,45 +1263,58 @@ PROTOCOLS = {
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
         ],
     },
-    "http": {
-        "label": "HTTP 代理", "needs_cert": False,
-        "fields": [
-            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-http"},
-            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "d": "user"},
-            {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
-            {"k": "cert", "l": "证书域名 (留空=明文HTTP)", "t": "cert"},
-            {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
-        ],
-    },
     "socks": {
         "label": "SOCKS5", "needs_cert": False,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-socks"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "d": "user"},
+            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "auto": "user"},
             {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
         ],
     },
-    "shadowsocks": {
-        "label": "Shadowsocks 2022", "needs_cert": False,
+    "http": {
+        "label": "HTTP / HTTPS 代理", "needs_cert": False,
         "fields": [
-            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-ss"},
+            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-http"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "method", "l": "加密方式", "t": "select",
-             "opts": ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
-                      "2022-blake3-chacha20-poly1305", "aes-128-gcm", "chacha20-ietf-poly1305"],
-             "d": "2022-blake3-aes-128-gcm"},
-            {"k": "password", "l": "密码", "t": "text", "auto": "sspass"},
+            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "d": "user"},
+            {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
+            {"k": "cert", "l": "证书域名 (留空=明文HTTP)", "t": "cert_opt"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
+        ],
+    },
+    "redirect": {
+        "label": "Redirect (透明代理 TCP)", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "透明-redirect"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+        ],
+    },
+    "tproxy": {
+        "label": "TProxy (透明代理 TCP/UDP)", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "透明-tproxy"},
+            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
+            {"k": "network", "l": "监听网络", "t": "select", "opts": ["tcp+udp", "tcp", "udp"], "d": "tcp+udp"},
+        ],
+    },
+    "tun": {
+        "label": "TUN (虚拟网卡)", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "网卡-tun"},
+            {"k": "iface", "l": "网卡名", "t": "text", "d": "tun0"},
+            {"k": "addr", "l": "网卡地址 (CIDR)", "t": "text", "d": "172.19.0.1/30"},
+            {"k": "mtu", "l": "MTU", "t": "number", "d": "9000"},
+            {"k": "stack", "l": "协议栈", "t": "select", "opts": ["system", "gvisor", "mixed"], "d": "system"},
+            {"k": "auto_route", "l": "自动配置路由 (auto_route)", "t": "bool", "d": "1"},
         ],
     },
 }
 
 
 # ════════════════════════════════════════════
-# 高级选项 —— 加速 / 抗封锁 / 传输层（对齐 s-ui）
+# 高级选项 —— 严格按协议实际支持的能力映射，去掉不支持的项
 # ════════════════════════════════════════════
 ADV_TCP = [
     {"k": "tfo", "l": "TCP Fast Open", "t": "bool", "d": "0",
@@ -970,9 +1338,11 @@ ADV_MUX = [
     {"k": "mux_up", "l": "Brutal 上行 Mbps", "t": "number", "d": "0"},
     {"k": "mux_down", "l": "Brutal 下行 Mbps", "t": "number", "d": "0"},
 ]
-ADV_TLS = [
+ADV_TLS_MIN = [
     {"k": "tls_min", "l": "TLS 最低版本", "t": "select", "opts": ["1.3", "1.2"], "d": "1.3",
      "h": "1.3 更快更隐蔽；只有老客户端连不上时才降到 1.2"},
+]
+ADV_TLS = ADV_TLS_MIN + [
     {"k": "alpn", "l": "ALPN", "t": "select",
      "opts": ["不设置", "h2,http/1.1", "h2", "http/1.1"], "d": "不设置",
      "h": "h2 多路复用更快；改动后客户端需重新拉订阅，不确定就保持不设置"},
@@ -1005,21 +1375,27 @@ ADV_HY2 = [
 ]
 
 _ADV_MAP = {
-    "hysteria2":   ADV_UDP + ADV_HY2,
-    "hysteria":    ADV_UDP,
-    "tuic":        ADV_UDP,
-    "vless":       ADV_TCP + ADV_UDP + ADV_MUX,
-    "vless-tls":   ADV_TCP + ADV_UDP + ADV_MUX + ADV_TLS + TRANSPORTS,
-    "vmess":       ADV_TCP + ADV_UDP + ADV_MUX + ADV_TLS + TRANSPORTS,
-    "trojan":      ADV_TCP + ADV_UDP + ADV_MUX + ADV_TLS + TRANSPORTS,
-    "anytls":      ADV_TCP + ADV_UDP + ADV_TLS,
-    "naive":       ADV_TCP + ADV_UDP + ADV_TLS,
-    "shadowtls":   ADV_TCP,
-    "snell":       ADV_TCP + ADV_UDP,
-    "mixed":       ADV_TCP + ADV_UDP,
-    "http":        ADV_TCP + ADV_UDP,
-    "socks":       ADV_TCP + ADV_UDP,
-    "shadowsocks": ADV_TCP + ADV_UDP + ADV_MUX,
+    "hysteria2":      ADV_UDP + ADV_HY2,                                # 纯 UDP/QUIC
+    "hysteria":       ADV_UDP,                                          # 纯 UDP/QUIC
+    "tuic":           ADV_UDP,                                          # 纯 UDP/QUIC
+    "vless":          ADV_TCP + ADV_MUX,                                # 纯 TCP；Reality 自管 TLS
+    "vless-tls":      ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
+    "vmess":          ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
+    "trojan":         ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
+    "trojan-reality": ADV_TCP + ADV_MUX,                                # 纯 TCP；Reality 自管 TLS
+    "anytls":         ADV_TCP + ADV_TLS,                                # 纯 TCP；自带复用，不支持 mux/transport
+    "anytls-reality": ADV_TCP,                                          # 纯 TCP；自带复用 + Reality 自管 TLS
+    "naive":          ADV_TCP + ADV_TLS_MIN,                            # 纯 TCP；不可改 ALPN
+    "shadowtls":      ADV_TCP,                                          # 纯 TCP
+    "snell":          ADV_TCP + ADV_UDP,                                # TCP + UDP
+    "shadowsocks":    ADV_TCP + ADV_UDP + ADV_MUX,                      # TCP + UDP + Multiplex
+    "direct":         ADV_TCP + ADV_UDP,                                # TCP + UDP
+    "mixed":          ADV_TCP + ADV_UDP,                                # TCP + UDP
+    "socks":          ADV_TCP + ADV_UDP,                                # TCP + UDP
+    "http":           ADV_TCP + ADV_TLS_MIN,                            # 纯 TCP（选证书时生效 TLS）
+    "redirect":       ADV_TCP,                                          # 纯 TCP
+    "tproxy":         ADV_TCP + ADV_UDP,                                # TCP + UDP
+    "tun":            [],                                               # 虚拟网卡，无端口监听级选项
 }
 for _p, _a in _ADV_MAP.items():
     PROTOCOLS[_p]["adv"] = _a
@@ -1143,11 +1519,45 @@ def apply_advanced(ib, uri, proto, f):
     return ib, uri
 
 
+def _build_reality_tls(f):
+    """构造 Reality TLS 配置（支持偷取外部网站或本地伪装网站），返回 (tls_dict, pub, sid, sni)"""
+    priv, pub = gen_reality()
+    try:
+        n_sid = max(1, min(8, int(f.get("sid_count", 8))))
+    except (TypeError, ValueError):
+        n_sid = 8
+    lens = [8, 5, 4, 6, 3, 7, 2, 1][:n_sid]
+    sids = [secrets.token_hex(x) for x in lens]
+    sid = sids[0]
+    if str(f.get("camo_mode", "")).startswith("本地"):
+        camo = get_camo_cfg()
+        if not (camo["enabled"] and camo["domain"]):
+            raise ValueError("请先在左侧「伪装网站」页启用本地伪装网站并选择证书域名")
+        sni = camo["domain"]
+        hs = {"server": "127.0.0.1", "server_port": camo["https_port"]}
+    else:
+        sni = (f.get("dest") or "www.nvidia.com").strip()
+        hs = {"server": sni, "server_port": 443}
+    tls_obj = {
+        "enabled": True, "server_name": sni,
+        "reality": {
+            "enabled": True,
+            "handshake": hs,
+            "private_key": priv,
+            "short_id": sids,
+        },
+    }
+    md = str(f.get("maxdiff", "1m")).strip()
+    if md and md != "0":
+        tls_obj["reality"]["max_time_difference"] = md
+    return tls_obj, pub, sid, sni
+
+
 def build_inbound(proto, f, tag):
     """返回 (inbound, share_uri)"""
-    port = int(f["port"])
+    port = int(f["port"]) if proto != "tun" else 0
     name = f.get("name") or tag
-    cert = f.get("cert", "")
+    cert = (f.get("cert") or "").strip()
     cp, kp, domain = "", "", ""
     if cert:
         domain = cert
@@ -1172,21 +1582,8 @@ def build_inbound(proto, f, tag):
         elif mt.startswith("不伪装"):
             pass  # 不配置 masquerade，sing-box 返回 404
         else:
-            ib["masquerade"] = {
-                "type": "string",
-                "status_code": 200,
-                "headers": {"Content-Type": ["text/html; charset=utf-8"],
-                            "Server": ["nginx"]},
-                "content": ("<!doctype html><html><head><meta charset=utf-8>"
-                            "<title>Welcome to nginx!</title><style>body{width:35em;margin:0 auto;"
-                            "font-family:Tahoma,Verdana,Arial,sans-serif}</style></head><body>"
-                            "<h1>Welcome to nginx!</h1><p>If you see this page, the nginx web server "
-                            "is successfully installed and working. Further configuration is required.</p>"
-                            "<p>For online documentation and support please refer to "
-                            "<a href=\"http://nginx.org/\">nginx.org</a>.<br/>"
-                            "Commercial support is available at "
-                            "<a href=\"http://nginx.com/\">nginx.com</a>.</p>"
-                            "<p><em>Thank you for using nginx.</em></p></body></html>")}
+            ensure_camo_files(domain=domain)
+            ib["masquerade"] = {"type": "file", "directory": CAMO_DIR}
         # BBR 档位：只有上下行留空（即真的走 BBR）时才写，填了带宽是 Brutal，写了也无效
         _bbr = (str(f.get("bbr") or "").split() or ["standard"])[0]
         if up <= 0 and dn <= 0 and _bbr in ("conservative", "aggressive"):
@@ -1215,46 +1612,50 @@ def build_inbound(proto, f, tag):
         uri = f"hysteria2://{uenc(f['password'])}@{domain}:{port}?{q}#{uenc(name)}"
 
     elif proto == "vless":
-        priv, pub = gen_reality()
-        # 多个 short_id：长度不一，更贴近真实分布
-        try:
-            n_sid = max(1, min(8, int(f.get("sid_count", 8))))
-        except (TypeError, ValueError):
-            n_sid = 8
-        lens = [8, 5, 4, 6, 3, 7, 2, 1][:n_sid]
-        sids = [secrets.token_hex(x) for x in lens]
-        sid = sids[0]
-        dest = f["dest"]
-        srv = f["server"]
+        tls_obj, pub, sid, sni = _build_reality_tls(f)
+        srv = (f.get("server") or "").strip() or (sni if str(f.get("camo_mode", "")).startswith("本地") else public_ip())
         use_vision = not f.get("flow", "").startswith("无")
         user = {"uuid": f["uuid"]}
         if use_vision:
             user["flow"] = "xtls-rprx-vision"
         ib = {"type": "vless", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [user],
-              "tls": {"enabled": True, "server_name": dest,
-                      "reality": {"enabled": True,
-                                  "handshake": {"server": dest, "server_port": 443},
-                                  "private_key": priv, "short_id": sids}}}
-        md = str(f.get("maxdiff", "0")).strip()
-        if md and md != "0":
-            ib["tls"]["reality"]["max_time_difference"] = md
+              "users": [user], "tls": tls_obj}
         uri = (f"vless://{f['uuid']}@{srv}:{port}?encryption=none&security=reality"
-               f"&sni={dest}&fp=chrome&pbk={pub}&sid={sid}&type=tcp"
-               + (f"&flow=xtls-rprx-vision" if use_vision else "")
+               f"&sni={sni}&fp=chrome&pbk={pub}&sid={sid}&type=tcp"
+               + ("&flow=xtls-rprx-vision" if use_vision else "")
                + f"#{uenc(name)}")
 
     elif proto == "anytls":
         ib = {"type": "anytls", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"password": f["password"]}], "padding_scheme": [],
+              "users": [{"password": f["password"]}],
               "tls": {"enabled": True, "certificate_path": cp, "key_path": kp}}
         uri = f"anytls://{uenc(f['password'])}@{domain}:{port}?security=tls&sni={domain}&insecure=0#{uenc(name)}"
+
+    elif proto == "anytls-reality":
+        tls_obj, pub, sid, sni = _build_reality_tls(f)
+        srv = (f.get("server") or "").strip() or (sni if str(f.get("camo_mode", "")).startswith("本地") else public_ip())
+        ib = {"type": "anytls", "tag": tag, "listen": "::", "listen_port": port,
+              "users": [{"password": f["password"]}], "tls": tls_obj}
+        uri = (f"anytls://{uenc(f['password'])}@{srv}:{port}?security=reality"
+               f"&sni={sni}&fp=chrome&pbk={pub}&sid={sid}#{uenc(name)}")
 
     elif proto == "trojan":
         ib = {"type": "trojan", "tag": tag, "listen": "::", "listen_port": port,
               "users": [{"password": f["password"]}],
               "tls": {"enabled": True, "certificate_path": cp, "key_path": kp}}
+        if _bl(f, "use_fallback"):
+            camo = get_camo_cfg()
+            if camo["enabled"] and camo["http_port"]:
+                ib["fallback"] = {"server": "127.0.0.1", "server_port": camo["http_port"]}
         uri = f"trojan://{uenc(f['password'])}@{domain}:{port}?security=tls&sni={domain}&type=tcp&fp=chrome#{uenc(name)}"
+
+    elif proto == "trojan-reality":
+        tls_obj, pub, sid, sni = _build_reality_tls(f)
+        srv = (f.get("server") or "").strip() or (sni if str(f.get("camo_mode", "")).startswith("本地") else public_ip())
+        ib = {"type": "trojan", "tag": tag, "listen": "::", "listen_port": port,
+              "users": [{"password": f["password"]}], "tls": tls_obj}
+        uri = (f"trojan://{uenc(f['password'])}@{srv}:{port}?security=reality"
+               f"&sni={sni}&fp=chrome&pbk={pub}&sid={sid}&type=tcp#{uenc(name)}")
 
     elif proto == "tuic":
         ib = {"type": "tuic", "tag": tag, "listen": "::", "listen_port": port,
@@ -1267,11 +1668,14 @@ def build_inbound(proto, f, tag):
 
     elif proto == "vmess":
         ib = {"type": "vmess", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"uuid": f["uuid"], "alterId": 0}],
-              "tls": {"enabled": True, "certificate_path": cp, "key_path": kp}}
-        vm = {"v": "2", "ps": name, "add": domain, "port": str(port), "id": f["uuid"],
-              "aid": "0", "net": "tcp", "type": "none", "host": domain,
-              "tls": "tls", "sni": domain}
+              "users": [{"uuid": f["uuid"], "alterId": 0}]}
+        srv = domain or (f.get("server") or "").strip() or public_ip()
+        vm = {"v": "2", "ps": name, "add": srv, "port": str(port), "id": f["uuid"],
+              "aid": "0", "net": "tcp", "type": "none", "host": srv, "tls": ""}
+        if cert:
+            ib["tls"] = {"enabled": True, "certificate_path": cp, "key_path": kp}
+            vm["tls"] = "tls"
+            vm["sni"] = domain
         uri = "vmess://" + b64(json.dumps(vm, ensure_ascii=False))
 
     elif proto == "vless-tls":
@@ -1314,14 +1718,31 @@ def build_inbound(proto, f, tag):
 
     elif proto == "snell":
         srv = f["server"]
+        ver = int(f.get("ver") or 6)
         ib = {"type": "snell", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"psk": f["psk"]}], "version": 4}
-        ob = f.get("obfs", "关闭")
+              "version": ver, "psk": f["psk"]}
+        ob = (f.get("obfs") or "").strip()
         q = ""
-        if ob != "关闭":
-            ib["obfs"] = {"type": ob}
-            q = f"&obfs={ob}"
-        uri = f"snell://{uenc(f['psk'])}@{srv}:{port}?version=4{q}#{uenc(name)}"
+        if ver == 6 and ob in ("default", "unshaped"):
+            ib["mode"] = ob
+        elif ver == 5 and ob in ("none", "http"):
+            ib["obfs_mode"] = ob
+            if ob == "http":
+                q = "&obfs=http"
+        uri = f"snell://{uenc(f['psk'])}@{srv}:{port}?version={ver}{q}#{uenc(name)}"
+
+    elif proto == "direct":
+        ib = {"type": "direct", "tag": tag, "listen": "::", "listen_port": port}
+        net = (f.get("network") or "").strip()
+        if net in ("tcp", "udp"):
+            ib["network"] = net
+        oa = (f.get("override_address") or "").strip()
+        op = int(f.get("override_port") or 0)
+        if oa:
+            ib["override_address"] = oa
+        if op > 0:
+            ib["override_port"] = op
+        uri = ""
 
     elif proto == "mixed":
         srv = f["server"]
@@ -1360,6 +1781,27 @@ def build_inbound(proto, f, tag):
         ib = {"type": "shadowsocks", "tag": tag, "listen": "::", "listen_port": port,
               "method": method, "password": pw}
         uri = f"ss://{b64(method + ':' + pw)}@{srv}:{port}#{uenc(name)}"
+
+    elif proto == "redirect":
+        ib = {"type": "redirect", "tag": tag, "listen": "::", "listen_port": port}
+        uri = ""
+
+    elif proto == "tproxy":
+        ib = {"type": "tproxy", "tag": tag, "listen": "::", "listen_port": port}
+        net = (f.get("network") or "").strip()
+        if net in ("tcp", "udp"):
+            ib["network"] = net
+        uri = ""
+
+    elif proto == "tun":
+        addr = (f.get("addr") or "172.19.0.1/30").strip()
+        ib = {"type": "tun", "tag": tag,
+              "interface_name": (f.get("iface") or "tun0").strip(),
+              "address": [x.strip() for x in addr.split(",") if x.strip()],
+              "mtu": int(f.get("mtu") or 9000),
+              "stack": f.get("stack") or "system",
+              "auto_route": _bl(f, "auto_route")}
+        uri = ""
     else:
         raise ValueError("不支持的协议")
 
@@ -1780,6 +2222,8 @@ def cert_reload_loop():
         CERT_SIG["sig"] = sig
         CERT_SIG["fails"] = 0
         cache_bust("certs")                    # 证书换了，天数缓存立刻失效
+        if os.path.exists(NGINX_CAMO_CONF):
+            sh("nginx -t >/dev/null 2>&1 && systemctl reload nginx", 15)
         d = cert_days_left(load_json(PANEL_CFG, {}).get("tls_domain", ""))
         runlog(f"证书已热重载，{ok} 个监听器生效"
                + (f"，新证书剩余 {d} 天" if d is not None else ""))
@@ -1956,7 +2400,6 @@ def api_inbounds():
     for r in c.get("route", {}).get("rules", []):
         for t in (r.get("inbound") or []):
             binds[t] = r.get("outbound")
-    d, now = load_users(), time.time()
     for ib in c.get("inbounds", []):
         t = ib.get("tag")
         if t.endswith("-ss") and ib.get("listen") == "127.0.0.1":
@@ -1965,13 +2408,9 @@ def api_inbounds():
         p = node_proto(ib, m)
         tot = STATS["totals"].get(t, {})
         lv = STATS["live"].get(t, {})
-        out.append({"tag": t, "type": ib.get("type"), "port": ib.get("listen_port"),
+        out.append({"tag": t, "type": ib.get("type"), "port": ib.get("listen_port") or "",
                     "proto": p, "name": info.get("name", t), "uri": info.get("uri", ""),
                     "bind": binds.get(t, "direct"),
-                    "multi": p in MULTI_USER and bool(ib.get("users")),
-                    "users": [u["name"] for u in d["users"] if t in (u.get("inbounds") or [])],
-                    "active_users": sum(1 for u in d["users"]
-                                        if t in (u.get("inbounds") or []) and user_active(u, now)),
                     "up": tot.get("up", 0), "down": tot.get("down", 0),
                     "conns": lv.get("conns", 0)})
     return out
@@ -2014,12 +2453,8 @@ def api_add_inbound(body):
     c.setdefault("inbounds", []).append(ib)
     if extra:
         c["inbounds"].append(extra)
-    old_users = load_json(USERS_FILE, None)
-    set_node_users(tag, body.get("users"))
     okk, msg = apply_config(c)
     if not okk:
-        if old_users is not None:
-            save_json(USERS_FILE, old_users)
         return False, msg
     m = meta()
     m[tag] = {"name": f.get("name", tag), "uri": uri, "proto": proto,
@@ -2092,25 +2527,38 @@ def inbound_to_fields(ib, proto, info):
         mq = ib.get("masquerade")
         if not mq:
             f["masq_type"] = "不伪装(返回404)"
-        elif (mq or {}).get("type") == "proxy":
-            f["masq_type"] = "反代网站(内容最真实)"
+        elif isinstance(mq, dict) and mq.get("type") == "proxy":
+            f["masq_type"] = "反代外部网站(内容真实)"
             f["masq"] = mq.get("url", "")
         else:
-            f["masq_type"] = "内置页面(最快，不出网)"
+            f["masq_type"] = "本地伪装网站(推荐，与Reality共用)"
         mm = re.search(r"mport=([0-9\-]+)", uri)
         f["hop"] = mm.group(1) if mm else ""
-    elif proto == "vless":
-        f["uuid"] = u0.get("uuid", "")
-        f["dest"] = tls.get("server_name", "")
-        f["flow"] = ("xtls-rprx-vision (推荐，性能最好)" if u0.get("flow") else "无")
-        f["regen"] = "保持现有密钥（编辑时推荐）"
+    elif proto in ("vless", "anytls-reality", "trojan-reality"):
+        if proto == "vless":
+            f["uuid"] = u0.get("uuid", "")
+            f["flow"] = ("xtls-rprx-vision (推荐，性能最好)" if u0.get("flow") else "无")
+        else:
+            f["password"] = u0.get("password", "")
         _r = (tls.get("reality") or {})
+        _hs = (_r.get("handshake") or {}).get("server", "")
+        if _hs == "127.0.0.1":
+            f["camo_mode"] = "本地伪装网站 (与Hysteria2共用)"
+            f["dest"] = "www.nvidia.com"
+        else:
+            f["camo_mode"] = "偷取外部网站 (免证书)"
+            f["dest"] = tls.get("server_name", "")
+        f["regen"] = "保持现有密钥（编辑时推荐）"
         f["sid_count"] = str(len(_r.get("short_id") or [])) or "8"
-        f["maxdiff"] = _r.get("max_time_difference", "0") or "0"
+        f["maxdiff"] = _r.get("max_time_difference", "1m") or "0"
     elif proto in ("vless-tls", "vmess"):
         f["uuid"] = u0.get("uuid", "")
+        if proto == "vmess" and not cert:
+            f["cert"] = ""
     elif proto in ("anytls", "trojan"):
         f["password"] = u0.get("password", "")
+        if proto == "trojan":
+            f["use_fallback"] = "1" if ib.get("fallback") else "0"
     elif proto == "tuic":
         f["uuid"] = u0.get("uuid", "")
         f["password"] = u0.get("password", "")
@@ -2130,8 +2578,22 @@ def inbound_to_fields(ib, proto, info):
         f["user"] = u0.get("username", "")
         f["password"] = u0.get("password", "")
     elif proto == "snell":
-        f["psk"] = u0.get("psk", "")
-        f["obfs"] = (ib.get("obfs") or {}).get("type", "关闭") or "关闭"
+        f["ver"] = str(ib.get("version") or 6)
+        f["psk"] = ib.get("psk") or u0.get("psk", "")
+        f["obfs"] = ib.get("mode") or ib.get("obfs_mode") or "default"
+    elif proto == "direct":
+        f["network"] = ib.get("network") or "tcp+udp"
+        f["override_address"] = ib.get("override_address", "")
+        f["override_port"] = str(ib.get("override_port", 0) or 0)
+    elif proto == "tproxy":
+        f["network"] = ib.get("network") or "tcp+udp"
+    elif proto == "tun":
+        f["iface"] = ib.get("interface_name", "tun0")
+        addr = ib.get("address") or []
+        f["addr"] = ",".join(addr) if isinstance(addr, list) else str(addr)
+        f["mtu"] = str(ib.get("mtu", 9000))
+        f["stack"] = ib.get("stack", "system")
+        f["auto_route"] = "1" if ib.get("auto_route") else "0"
     elif proto in ("socks", "mixed", "http"):
         f["user"] = u0.get("username", "")
         f["password"] = u0.get("password", "")
@@ -2159,6 +2621,7 @@ def inbound_to_fields(ib, proto, info):
         f["mux_down"] = str(br.get("down_mbps", 0) or 0)
     if "tls_min" in keys:
         f["tls_min"] = tls.get("min_version") or "1.3"
+    if "alpn" in keys:
         al = tls.get("alpn")
         f["alpn"] = ",".join(al) if al else "不设置"
     if "transport" in keys:
@@ -2176,8 +2639,13 @@ def guess_proto(ib):
     """无记录时从配置判断协议种类"""
     t = ib.get("type")
     tls = ib.get("tls") or {}
+    is_reality = bool((tls.get("reality") or {}).get("enabled"))
     if t == "vless":
-        return "vless" if (tls.get("reality") or {}).get("enabled") else "vless-tls"
+        return "vless" if is_reality else "vless-tls"
+    if t == "anytls" and is_reality:
+        return "anytls-reality"
+    if t == "trojan" and is_reality:
+        return "trojan-reality"
     return t if t in PROTOCOLS else ""
 
 
@@ -2200,8 +2668,8 @@ def api_edit_inbound(tag, body):
         ib, uri = build_inbound(proto, f, tag)
     except Exception as e:
         return False, f"生成失败: {e}"
-    # Reality：默认沿用原密钥；选了「重新生成」或 dest 变了才换新的
-    if proto == "vless":
+    # Reality：默认沿用原密钥；选了「重新生成」或 dest/sni 变了才换新的
+    if proto in ("vless", "anytls-reality", "trojan-reality"):
         oldr = ((old.get("tls") or {}).get("reality") or {})
         newr = ((ib.get("tls") or {}).get("reality") or {})
         same_dest = (old.get("tls") or {}).get("server_name") == (ib.get("tls") or {}).get("server_name")
@@ -2231,18 +2699,16 @@ def api_edit_inbound(tag, body):
         newins.append(extra)
     c["inbounds"] = newins
 
-    old_users = load_json(USERS_FILE, None)
-    set_node_users(tag, body.get("users"))
     okk, msg = apply_config(c)
     if not okk:
-        if old_users is not None:
-            save_json(USERS_FILE, old_users)
         return False, msg
     info.update({"name": f.get("name", tag), "uri": uri, "proto": proto,
                  "fields": f, "edited": time.strftime("%F %T")})
     m[tag] = info
     save_json(META_FILE, m)
     rebuild_sub()
+    if proto == "hysteria2" and f.get("hop"):
+        setup_hop(f["hop"], int(f["port"]))
     return True, {"tag": tag, "uri": uri}
 
 
@@ -2259,7 +2725,6 @@ def api_del_inbound(tag):
     m = meta()
     m.pop(tag, None)
     save_json(META_FILE, m)
-    drop_node_from_users(tag)
     STATS["totals"].pop(tag, None)
     rebuild_sub()
     return True, "已删除"
@@ -2506,143 +2971,14 @@ def api_test_outbound(tag):
 
 
 # ════════════════════════════════════════════
-# HTTP
+# 节点辅助 & 流量统计
 # ════════════════════════════════════════════
-# ════════════════════════════════════════════
-# 多用户（参照 s-ui 的 Clients）
-#
-# 用户表存在 users.json，节点配置里的 users 由 sync_users 每次应用配置时
-# 重新生成：节点原有的用户（建节点时的那一个，也就是现有订阅）原样保留，
-# 面板用户追加在后面。面板追加过哪些用户记在 managed 里，下次先摘掉再按
-# 当前用户表重建 —— 这样删除、停用、到期都能干净地移除，又不碰手写的用户。
-# ════════════════════════════════════════════
-USERS_FILE = f"{SB_ETC}/users.json"
 STATS_FILE = f"{SB_ETC}/stats.json"
-USER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-
-# 支持多用户的协议 -> sing-box 用户对象
-# Shadowsocks 2022 多用户要求客户端带「服务端密钥:用户密钥」，开启后原有的单密码
-# 链接立即失效；ShadowTLS / Snell 共用一个密钥 —— 这三种不做多用户，避免破坏现有订阅
-MULTI_USER = {
-    "hysteria2": lambda u: {"name": u["name"], "password": u["password"]},
-    "vless":     lambda u: {"name": u["name"], "uuid": u["uuid"]},
-    "vless-tls": lambda u: {"name": u["name"], "uuid": u["uuid"]},
-    "trojan":    lambda u: {"name": u["name"], "password": u["password"]},
-    "anytls":    lambda u: {"name": u["name"], "password": u["password"]},
-    "tuic":      lambda u: {"name": u["name"], "uuid": u["uuid"], "password": u["password"]},
-    "vmess":     lambda u: {"name": u["name"], "uuid": u["uuid"], "alterId": 0},
-    "hysteria":  lambda u: {"name": u["name"], "auth_str": u["password"]},
-    "naive":     lambda u: {"username": u["name"], "password": u["password"]},
-    "socks":     lambda u: {"username": u["name"], "password": u["password"]},
-    "mixed":     lambda u: {"username": u["name"], "password": u["password"]},
-    "http":      lambda u: {"username": u["name"], "password": u["password"]},
-}
-
-
-def load_users():
-    d = load_json(USERS_FILE, {})
-    if not isinstance(d, dict):
-        d = {}
-    d.setdefault("users", [])
-    d.setdefault("managed", {})
-    return d
-
-
-def save_users(d):
-    save_json(USERS_FILE, d)
-
-
-def _uid(x):
-    return x.get("name") or x.get("username") or ""
-
-
-def user_active(u, now=None):
-    now = now or time.time()
-    exp = int(u.get("expiry") or 0)
-    return bool(u.get("enable", True)) and (exp == 0 or exp > now)
 
 
 def node_proto(ib, m=None):
     m = meta() if m is None else m
     return (m.get(ib.get("tag"), {}) or {}).get("proto") or guess_proto(ib)
-
-
-def sync_users(c):
-    """把用户表写进各节点。返回新的 managed（应用成功后再保存）"""
-    data = load_users()
-    m, now = meta(), time.time()
-    old = data.get("managed", {})
-    new = {}
-    for ib in c.get("inbounds", []):
-        tag = ib.get("tag")
-        drop = set(old.get(tag, []))
-        cur = ib.get("users") or []
-        base = [x for x in cur if _uid(x) not in drop] if drop else list(cur)
-        mk = MULTI_USER.get(node_proto(ib, m))
-        add = []
-        # 节点本身没有认证用户（如无密码的 SOCKS）时不加：一加就变成必须认证，原链接失效
-        if mk and base:
-            flow = base[0].get("flow")
-            taken = {_uid(x) for x in base}
-            for u in data["users"]:
-                if tag in (u.get("inbounds") or []) and user_active(u, now) \
-                        and u["name"] not in taken:
-                    o = mk(u)
-                    if flow:
-                        o["flow"] = flow
-                    add.append(o)
-        if drop or add:
-            ib["users"] = base + add
-        if add:
-            new[tag] = [_uid(o) for o in add]
-    return new
-
-
-def _save_managed(managed):
-    d = load_users()
-    if d.get("managed") != managed:
-        d["managed"] = managed
-        save_users(d)
-
-
-def swap_cred(uri, proto, u):
-    """把节点分享链接里的凭据换成某个用户的"""
-    if proto == "vmess":
-        vm = json.loads(base64.b64decode(uri[8:] + "==").decode())
-        vm["id"] = u["uuid"]
-        return "vmess://" + b64(json.dumps(vm, ensure_ascii=False))
-    if proto == "hysteria":
-        return _uq(uri, auth=u["password"])
-    if proto in ("vless", "vless-tls"):
-        cred = u["uuid"]
-    elif proto == "tuic":
-        cred = f"{u['uuid']}:{uenc(u['password'])}"
-    elif proto in ("naive", "http"):
-        cred = f"{uenc(u['name'])}:{uenc(u['password'])}"
-    elif proto in ("socks", "mixed"):
-        cred = b64(f"{u['name']}:{u['password']}")
-    else:
-        cred = uenc(u["password"])
-    return re.sub(r"^([a-z0-9+]+://)[^@/]*@", lambda mm: mm.group(1) + cred + "@", uri, count=1)
-
-
-def user_links(u, c=None, m=None):
-    c, m = c or cfg(), meta() if m is None else m
-    out = []
-    for ib in c.get("inbounds", []):
-        tag = ib.get("tag")
-        if tag not in (u.get("inbounds") or []):
-            continue
-        info = m.get(tag, {})
-        proto = node_proto(ib, m)
-        uri = info.get("uri", "")
-        if not uri or proto not in MULTI_USER or not ib.get("users"):
-            continue
-        try:
-            out.append({"tag": tag, "name": info.get("name", tag), "uri": swap_cred(uri, proto, u)})
-        except Exception:
-            pass
-    return out
 
 
 def sub_base_url():
@@ -2652,202 +2988,19 @@ def sub_base_url():
     return f"{sch}://{dom or public_ip()}:{pc.get('sub_port', 8080)}/"
 
 
-def _new_user(name, f):
-    return {"name": name, "enable": bool(f.get("enable", True)),
-            "group": str(f.get("group") or "")[:32], "remark": str(f.get("remark") or "")[:200],
-            "expiry": int(f.get("expiry") or 0), "inbounds": list(f.get("inbounds") or []),
-            "uuid": f.get("uuid") or gen_uuid(),
-            "password": f.get("password") or secrets.token_urlsafe(12),
-            "sub": secrets.token_hex(16), "created": int(time.time())}
-
-
-def _commit_users(d):
-    """保存用户表并应用到 sing-box；失败时恢复原表"""
-    old = load_json(USERS_FILE, None)
-    save_users(d)
-    okk, msg = apply_config(cfg())
-    if not okk:
-        if old is None:
-            try:
-                os.remove(USERS_FILE)
-            except OSError:
-                pass
-        else:
-            save_json(USERS_FILE, old)
-    return okk, msg
-
-
-def _clean_inbounds(tags):
-    exist = {i.get("tag") for i in cfg().get("inbounds", [])}
-    return [t for t in (tags or []) if t in exist]
-
-
-def api_users():
-    c, m = cfg(), meta()
-    d, now = load_users(), time.time()
-    nodes = []
-    for ib in c.get("inbounds", []):
-        t = ib.get("tag")
-        if t.endswith("-ss") and ib.get("listen") == "127.0.0.1":
-            continue                      # ShadowTLS 的内部入站
-        p = node_proto(ib, m)
-        nodes.append({"tag": t, "name": m.get(t, {}).get("name", t), "proto": p,
-                      "multi": p in MULTI_USER and bool(ib.get("users"))})
-    users = []
-    for u in d["users"]:
-        exp = int(u.get("expiry") or 0)
-        users.append(dict(u, active=user_active(u, now), expired=bool(exp and exp <= now)))
-    return {"users": users, "nodes": nodes, "sub_base": sub_base_url()}
-
-
-def api_user_save(name, f, create):
-    d = load_users()
-    nn = (f.get("name") or "").strip()
-    if not USER_NAME_RE.match(nn):
-        return False, "用户名需为 1-32 位字母、数字、. _ -"
-    names = {u["name"] for u in d["users"]}
-    if create:
-        if nn in names:
-            return False, "用户名已存在"
-        u = _new_user(nn, f)
-        u["inbounds"] = _clean_inbounds(u["inbounds"])
-        d["users"].append(u)
-    else:
-        u = next((x for x in d["users"] if x["name"] == name), None)
-        if not u:
-            return False, "用户不存在"
-        if nn != name and nn in names:
-            return False, "用户名已存在"
-        u.update(name=nn, enable=bool(f.get("enable", True)),
-                 group=str(f.get("group") or "")[:32], remark=str(f.get("remark") or "")[:200],
-                 expiry=int(f.get("expiry") or 0), inbounds=_clean_inbounds(f.get("inbounds")))
-        if f.get("uuid"):
-            u["uuid"] = f["uuid"].strip()
-        if f.get("password"):
-            u["password"] = f["password"].strip()
-    if not re.match(r"^[0-9a-fA-F-]{36}$", u["uuid"]):
-        return False, "UUID 格式无效"
-    okk, msg = _commit_users(d)
-    return (True, "已保存") if okk else (False, msg)
-
-
-def api_users_bulk(f):
-    d = load_users()
-    try:
-        n = max(1, min(200, int(f.get("count") or 1)))
-        start = max(0, int(f.get("start") or 1))
-    except (TypeError, ValueError):
-        return False, "数量无效"
-    prefix = (f.get("prefix") or "user").strip()
-    if not USER_NAME_RE.match(prefix + "0"):
-        return False, "前缀只能包含字母、数字、. _ -"
-    names = {u["name"] for u in d["users"]}
-    made = 0
-    for i in range(start, start + n * 3):
-        if made >= n:
-            break
-        nm = f"{prefix}{i}"
-        if nm in names or len(nm) > 32:
-            continue
-        u = _new_user(nm, f)
-        u["inbounds"] = _clean_inbounds(u["inbounds"])
-        d["users"].append(u)
-        names.add(nm)
-        made += 1
-    okk, msg = _commit_users(d)
-    return (True, f"已添加 {made} 个用户") if okk else (False, msg)
-
-
-def api_user_del(names):
-    d = load_users()
-    keep = [u for u in d["users"] if u["name"] not in set(names)]
-    if len(keep) == len(d["users"]):
-        return False, "用户不存在"
-    d["users"] = keep
-    okk, msg = _commit_users(d)
-    return (True, "已删除") if okk else (False, msg)
-
-
-def api_user_reset(name, what):
-    d = load_users()
-    u = next((x for x in d["users"] if x["name"] == name), None)
-    if not u:
-        return False, "用户不存在"
-    if what == "sub":
-        u["sub"] = secrets.token_hex(16)
-        save_users(d)                     # 订阅地址不影响 sing-box，不用重启
-        return True, "订阅地址已更换，旧地址立即失效"
-    u["uuid"], u["password"] = gen_uuid(), secrets.token_urlsafe(12)
-    okk, msg = _commit_users(d)
-    return (True, "凭据已重新生成，该用户需重新拉订阅") if okk else (False, msg)
-
-
-def set_node_users(tag, names):
-    """节点弹窗里勾选的用户 -> 写回用户表（不应用，交给调用方一起应用）"""
-    if names is None:
-        return
-    d = load_users()
-    want = set(names)
-    for u in d["users"]:
-        ins = [t for t in (u.get("inbounds") or []) if t != tag]
-        if u["name"] in want:
-            ins.append(tag)
-        u["inbounds"] = ins
-    save_users(d)
-
-
-def drop_node_from_users(tag):
-    d = load_users()
-    changed = False
-    for u in d["users"]:
-        if tag in (u.get("inbounds") or []):
-            u["inbounds"] = [t for t in u["inbounds"] if t != tag]
-            changed = True
-    if d.get("managed", {}).pop(tag, None) is not None:
-        changed = True
-    if changed:
-        save_users(d)
-
-
-def find_user_by_sub(tok):
-    if not tok:
-        return None
-    return next((u for u in load_users()["users"] if u.get("sub") == tok), None)
-
-
-USERS_SIG = {"v": None}
-
-
-def users_loop():
-    """到期检查：活跃用户集合一变（有人到期）就重新应用配置，把他从节点里摘掉"""
-    time.sleep(20)
-    # 面板升级后的第一次：配置里还没有 Clash API / 用户，补齐一次（sing-box 会重启一下）
+def ensure_startup_config():
+    """启动后补齐一次流量统计所需的 Clash API（若配置已有则无动作）"""
     try:
         c = cfg()
         c2 = json.loads(json.dumps(c))
-        sync_users(c2)
         ensure_clash_api(c2)
         if c.get("inbounds") and c2 != c:
             with LOCK:
                 okk, msg = apply_config(cfg())
-            runlog("已补齐流量统计接口 / 用户配置" if okk else f"补齐配置失败: {msg[:120]}",
+            runlog("已补齐流量统计接口" if okk else f"补齐配置失败: {msg[:120]}",
                    "info" if okk else "error")
     except Exception as e:
         runlog(f"启动同步异常: {type(e).__name__}: {e}", "error")
-    while True:
-        try:
-            now = time.time()
-            sig = json.dumps(sorted((u["name"], tuple(sorted(u.get("inbounds") or [])))
-                                    for u in load_users()["users"] if user_active(u, now)))
-            if USERS_SIG["v"] is not None and sig != USERS_SIG["v"]:
-                with LOCK:
-                    okk, msg = apply_config(cfg())
-                runlog("用户状态变化（到期/启用），已同步到节点" if okk
-                       else f"用户同步失败: {msg[:120]}", "info" if okk else "error")
-            USERS_SIG["v"] = sig
-        except Exception as e:
-            runlog(f"用户检查异常: {type(e).__name__}: {e}", "error")
-        time.sleep(60)
 
 
 # ════════════════════════════════════════════
@@ -2959,10 +3112,9 @@ def stats_poll(count_totals=True):
         del last[cid]
     raw = (int(d.get("uploadTotal") or 0), int(d.get("downloadTotal") or 0))
     pr = STATS["tot_raw"]
-    if pr and dt:
-        STATS["rate"] = {"up": max(0, raw[0] - pr[0]) / dt, "down": max(0, raw[1] - pr[1]) / dt}
-    STATS["tot_raw"] = raw
     if count_totals:
+        if pr and dt:
+            STATS["rate"] = {"up": max(0, raw[0] - pr[0]) / dt, "down": max(0, raw[1] - pr[1]) / dt}
         STATS["live"] = {k: {"conns": v["conns"], "ips": len(v["ips"]),
                              "up_rate": v["du"] / dt if dt else 0, "down_rate": v["dd"] / dt if dt else 0}
                          for k, v in live.items()}
@@ -2973,8 +3125,11 @@ def stats_poll(count_totals=True):
                                  conns=live.get(k, {}).get("conns", 0),
                                  ips=len(live.get(k, {}).get("ips", ())))
                          for k in tags}
+        STATS["rate"] = {"up": sum(v.get("up_rate", 0) for v in ar.values()),
+                         "down": sum(v.get("down_rate", 0) for v in ar.values())}
+    STATS["tot_raw"] = raw
     STATS["conns"] = sum(v["conns"] for v in live.values())
-    STATS["hist"].append([int(now), round(STATS["rate"]["up"]), round(STATS["rate"]["down"])])
+    STATS["hist"].append([int(now), round(STATS["rate"]["up"], 2), round(STATS["rate"]["down"], 2)])
     del STATS["hist"][:-120]
     STATS.update(t=now, ok=True, err="", primed=True)
 
@@ -3090,28 +3245,26 @@ def acct_poll():
 def stats_loop():
     STATS["totals"] = (load_json(STATS_FILE, {}) or {}).get("totals", {})
     time.sleep(8)
-    n = 0
+    ensure_startup_config()
     while True:
         if load_json(PANEL_CFG, {}).get("stats_disabled"):
             STATS.update(ok=False, err="流量统计已关闭")
             time.sleep(30)
             continue
-        # 实时连接数 / 在线 IP / 总速率：Clash API
+        # 累计流量与实时速率：iptables 内核精确计数，每 3 秒同步一次（与仪表盘轮询一致）
+        try:
+            rates = acct_poll()
+            if rates is not None:
+                STATS["acct_rates"] = rates
+        except Exception as e:
+            ACCT.update(ok=False, err=f"{type(e).__name__}: {e}"[:160])
+        # 实时连接数 / 在线 IP：Clash API
         try:
             stats_poll(count_totals=not ACCT.get("ok"))
         except Exception as e:
             STATS.update(ok=False, err=f"{type(e).__name__}: {e}"[:160], primed=False,
                          t=0, tot_raw=None)
             STATS["last"].clear()
-        # 累计流量：iptables 精确计数，每 9 秒读一次
-        if n % 3 == 0:
-            try:
-                rates = acct_poll()
-                if rates is not None:
-                    STATS["acct_rates"] = rates
-            except Exception as e:
-                ACCT.update(ok=False, err=f"{type(e).__name__}: {e}"[:160])
-        n += 1
         if time.time() - STATS["saved"] > 30:
             save_json(STATS_FILE, {"totals": STATS["totals"]})
             STATS["saved"] = time.time()
@@ -3258,8 +3411,6 @@ def sb_proc():
 
 def api_dashboard():
     c, m = cfg(), meta()
-    d = load_users()
-    now = time.time()
     nodes = []
     for ib in c.get("inbounds", []):
         t = ib.get("tag")
@@ -3268,12 +3419,8 @@ def api_dashboard():
         lv = STATS["live"].get(t, {})
         tot = STATS["totals"].get(t, {})
         p = node_proto(ib, m)
-        multi = p in MULTI_USER and bool(ib.get("users"))
         nodes.append({"tag": t, "name": m.get(t, {}).get("name", t), "proto": p,
-                      "port": ib.get("listen_port"), "multi": multi,
-                      # 不支持多用户的节点，分配了也不会生效，不能算进去
-                      "users": sum(1 for u in d["users"] if t in (u.get("inbounds") or []) and user_active(u, now))
-                      if multi else None,
+                      "port": ib.get("listen_port") or "",
                       "conns": lv.get("conns", 0), "ips": lv.get("ips", 0),
                       "up_rate": lv.get("up_rate", 0), "down_rate": lv.get("down_rate", 0),
                       "up": tot.get("up", 0), "down": tot.get("down", 0)})
@@ -3288,8 +3435,6 @@ def api_dashboard():
                       "acct_err": ACCT.get("err", ""),
                       "hist": STATS["hist"][-60:],
                       "disabled": bool(load_json(PANEL_CFG, {}).get("stats_disabled"))},
-            "users": {"total": len(d["users"]),
-                      "active": sum(1 for u in d["users"] if user_active(u, now))},
             "nodes": nodes}
 
 
@@ -3419,9 +3564,9 @@ def api_dns_set(b):
 # ════════════════════════════════════════════
 def api_backup():
     pc = load_json(PANEL_CFG, {})
-    return {"app": "sb-panel", "ver": 1, "time": time.strftime("%F %T"),
-            "config": cfg(), "meta": meta(), "users": load_users(),
-            "panel": {k: pc[k] for k in ("sub_token", "auto_update") if k in pc}}
+    return {"app": "sb-panel", "ver": 2, "time": time.strftime("%F %T"),
+            "config": cfg(), "meta": meta(),
+            "panel": {k: pc[k] for k in ("sub_token", "auto_update", "camo") if k in pc}}
 
 
 def api_restore(b):
@@ -3430,14 +3575,11 @@ def api_restore(b):
         return False, "不是本面板导出的备份文件"
     if not isinstance(bk.get("config", {}).get("inbounds", []), list):
         return False, "备份里的配置格式错误"
-    old_meta, old_users = load_json(META_FILE, {}), load_json(USERS_FILE, None)
+    old_meta = load_json(META_FILE, {})
     save_json(META_FILE, bk.get("meta") or {})
-    save_json(USERS_FILE, bk.get("users") or {"users": [], "managed": {}})
     okk, msg = apply_config(bk["config"])
     if not okk:
         save_json(META_FILE, old_meta)
-        if old_users is not None:
-            save_json(USERS_FILE, old_users)
         return False, msg
     pc = load_json(PANEL_CFG, {})
     pc.update(bk.get("panel") or {})
@@ -3714,16 +3856,15 @@ body.mopen{overflow:hidden}
 <div class="content">
 <div id="p-home"></div>
 <div id="p-in" style="display:none"><div class="bar"><button onclick="newNode()">+ 添加节点</button><span class="sp"></span><span class="mut" style="font-size:12px">流量为节点累计 · 首页可看实时速度</span></div><div id="inlist" class="grid"></div></div>
-<div id="p-users" style="display:none"></div>
 <div id="p-out" style="display:none"><div class="bar"><button onclick="newOut()">+ 添加出站</button>
  <button class="btn2" onclick="speedAll()">⚡ 全部测延迟</button></div><div id="outlist" class="grid"></div></div>
 <div id="p-cert" style="display:none"><div class="bar"><button onclick="newCert()">+ 申请证书</button></div><div id="certlist" class="grid"></div></div>
+<div id="p-camo" style="display:none"></div>
 <div id="p-route" style="display:none"></div>
 <div id="p-dns" style="display:none"></div>
 <div id="p-sub" style="display:none"><div class="card"><h3>订阅链接 <span class="badge">包含全部节点</span></h3>
  <div class="uri" id="suburl" onclick="cp(this.textContent)"></div>
- <div id="subinfo" style="margin-top:12px"></div></div>
- <div class="note">每个用户还有自己的订阅链接，只包含分配给他的节点，在「用户」页的「链接」里查看。</div></div>
+ <div id="subinfo" style="margin-top:12px"></div></div></div>
 <div id="p-ver" style="display:none"><div id="verbox"></div></div>
 <div id="p-log" style="display:none">
  <div class="card"><h3>系统健康 <span id="hdetail" class="badge">…</span></h3>
@@ -3742,7 +3883,7 @@ body.mopen{overflow:hidden}
 <div class="toast" id="toast"></div>
 <script>
 const BASE='__BASE__';
-let TK=localStorage.getItem('tk')||'',PROTOS={},CERTS=[],OUTS=[],USERS=null;
+let TK=localStorage.getItem('tk')||'',PROTOS={},CERTS=[],OUTS=[];
 const $=id=>document.getElementById(id);
 function msg(t,ok){const e=$('toast');e.textContent=t;e.className='toast show '+(ok?'ok':'err');clearTimeout(msg._t);msg._t=setTimeout(()=>e.className='toast',ok?3000:6000)}
 async function api(p,m,b){const r=await fetch(BASE+'/api'+p,{method:m||'GET',headers:{'Content-Type':'application/json','X-Token':TK},body:b?JSON.stringify(b):null});
@@ -3752,34 +3893,28 @@ function cp(t){navigator.clipboard.writeText(t).then(()=>msg('已复制',1),()=>
 function openM(html,wide){const b=$('mbox');b.className='mbox'+(wide?' wide':'');b.innerHTML=html;$('modal').classList.add('show')}
 function closeM(){$('modal').classList.remove('show')}
 
-// ── 格式化 ──
-function fmtB(n){n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(n<10?2:1):n)+' '+u[i]}
+// ── 格式化（流量与网速统一保留两位小数）──
+function fmtB(n){n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(2)+' '+u[i]}
 function fmtR(n){return fmtB(n)+'/s'}
 function fmtDur(s){if(s==null)return '—';const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
  return d?`${d}天${h}小时`:(h?`${h}小时${m}分`:`${m}分`)}
 function fmtTs(ts){if(!ts)return '—';const d=new Date(ts*1000);const p=x=>String(x).padStart(2,'0');
  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
-function toLocalInput(ts){if(!ts)return '';const d=new Date(ts*1000);const p=x=>String(x).padStart(2,'0');
- return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`}
-function expTxt(u){if(!u.expiry)return '<span class="mut">永久</span>';
- const left=u.expiry-Date.now()/1000;
- if(left<=0)return '<span class="badge r">已过期</span>';
- const d=Math.ceil(left/86400);return `<span class="${d<=3?'badge y':''}" title="${fmtTs(u.expiry)}">剩 ${d} 天</span>`}
 
 // ── 导航 ──
 const IC={
  home:'<path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
  in:'<path d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 7.9"/><path d="M12 11v9m-3-3 3 3 3-3"/>',
- users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6"/>',
  out:'<path d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 7.9"/><path d="M12 20v-9m-3 3 3-3 3 3"/>',
  cert:'<rect x="4" y="3" width="16" height="13" rx="2"/><path d="M8 8h8M8 11h5"/><path d="m9 16-1 5 4-2 4 2-1-5"/>',
+ camo:'<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
  route:'<circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M6 17V9a3 3 0 0 1 3-3h7M18 7v8a3 3 0 0 1-3 3H8"/>',
  dns:'<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/>',
  sub:'<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
  ver:'<path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/>',
  log:'<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
  set:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'};
-const PAGES=[['home','首页'],['in','节点'],['users','用户'],['out','出站'],['cert','证书'],'|',['route','路由规则'],['dns','DNS'],['sub','订阅'],'|',['ver','版本'],['log','日志'],['set','设置']];
+const PAGES=[['home','首页'],['in','节点'],['out','出站'],['cert','证书'],['camo','伪装网站'],'|',['route','路由规则'],['dns','DNS'],['sub','订阅'],'|',['ver','版本'],['log','日志'],['set','设置']];
 let CUR='home';
 function renderNav(){$('nav').innerHTML=PAGES.map(p=>p==='|'?'<div class="sep"></div>':
  `<a data-p="${p[0]}" onclick="go('${p[0]}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${IC[p[0]]}</svg>${p[1]}</a>`).join('')}
@@ -3790,8 +3925,8 @@ function go(p){if(CUR==='route'&&p!=='route'&&RT&&RT.dirty&&!confirm('路由规�
  document.querySelectorAll('.nav a').forEach(a=>a.classList.toggle('active',a.dataset.p===p));
  PAGES.forEach(x=>{if(x!=='|')$('p-'+x[0]).style.display=x[0]===p?'block':'none'});
  $('ptitle').textContent=(PAGES.find(x=>x[0]===p)||[0,''])[1];
- if(p==='home')loadHome();if(p==='in')loadIn();if(p==='users')loadUsers();if(p==='out')loadOut();
- if(p==='cert')loadCerts();if(p==='route')loadRoute();if(p==='dns')loadDns();if(p==='sub')loadSub();
+ if(p==='home')loadHome();if(p==='in')loadIn();if(p==='out')loadOut();
+ if(p==='cert')loadCerts();if(p==='camo')loadCamo();if(p==='route')loadRoute();if(p==='dns')loadDns();if(p==='sub')loadSub();
  if(p==='ver')loadVer();if(p==='log'){loadLog();loadHealth()}if(p==='set')loadSet()}
 
 function show(in_){$('login').style.display=in_?'none':'block';$('app').style.display=in_?'block':'none';
@@ -3864,88 +3999,88 @@ async function loadHome(silent){const box=$('p-home');
     <div class="row"><span>内存占用</span><span>${sb.rss?fmtB(sb.rss):'—'}</span></div>
     <div class="row"><span>已运行</span><span>${fmtDur(sb.uptime)}</span></div>
     <div class="row"><span>当前连接</span><span class="num">${sb.conns||0}</span></div>
-    <div class="row"><span>用户</span><span>${(d.users||{}).active||0} 启用 / ${(d.users||{}).total||0} 总数</span></div>
     <div class="row"><span>代理网速</span><span class="num">↓ ${fmtR((st.rate||{}).down||0)} · ↑ ${fmtR((st.rate||{}).up||0)}</span></div></div>
   </div>
   <div class="card"><h3>节点流量 ${mode}<span class="sp"></span><button class="btn2 sm" onclick="resetStats('')">全部清零</button></h3>
-   ${nodes.length?`<div class="tw"><table class="tbl"><tr><th>节点</th><th>协议</th><th>端口</th><th>用户</th><th>连接</th><th>在线 IP</th><th>实时 ↓ / ↑</th><th>累计 ↓ / ↑</th><th></th></tr>
-   ${nodes.map(n=>`<tr><td>${esc(n.name)}<div class="mut" style="font-size:11.5px">${esc(n.tag)}</div></td><td>${esc(n.proto)}</td><td class="num">${n.port||''}</td>
-    <td class="num">${n.users==null?'<span class="mut" title="该协议不支持多用户">—</span>':n.users}</td><td class="num">${n.conns}</td><td class="num">${n.ips}</td>
+   ${nodes.length?`<div class="tw"><table class="tbl"><tr><th>节点</th><th>协议</th><th>端口</th><th>连接</th><th>在线 IP</th><th>实时 ↓ / ↑</th><th>累计 ↓ / ↑</th><th></th></tr>
+   ${nodes.map(n=>`<tr><td>${esc(n.name)}<div class="mut" style="font-size:11.5px">${esc(n.tag)}</div></td><td>${esc(n.proto)}</td><td class="num">${n.port||'—'}</td>
+    <td class="num">${n.conns}</td><td class="num">${n.ips}</td>
     <td class="num">${fmtR(n.down_rate)}<br><span class="mut">${fmtR(n.up_rate)}</span></td>
     <td class="num"><b>${fmtB(n.down)}</b><br><span class="mut">${fmtB(n.up)}</span></td>
     <td><button class="ib" title="清零" onclick="resetStats('${esc(n.tag)}')">清零</button></td></tr>`).join('')}</table></div>`
    :'<div class="empty">还没有节点</div>'}
-   <p class="mut" style="font-size:12px;margin-top:10px">按节点统计。按用户统计需要把 sing-box 编译进面板（s-ui 的做法），那样就不能自选 sing-box 版本，所以这里不提供。</p></div>`}
+   <p class="mut" style="font-size:12px;margin-top:10px">由内核 iptables 按端口精确统计字节数，每 3 秒更新一次，不漏短连接。</p></div>`}
 async function resetStats(tag){if(!confirm(tag?`清零节点 ${tag} 的累计流量？`:'清零全部节点的累计流量？'))return;
  const r=await api('/stats-reset','POST',{tag});msg(r.msg,r.ok);loadHome()}
 
 // ════════ 节点 ════════
 async function loadIn(){const l=await api('/inbounds');OUTS=await api('/outbounds');
  $('inlist').innerHTML=l.length?l.map(n=>`<div class="card"><h3>${esc(n.name)}<span class="badge">${esc(n.proto||n.type)}</span>${n.conns?`<span class="badge g">${n.conns} 连接</span>`:''}</h3>
-  <div class="row"><span>标签 / 端口</span><span>${esc(n.tag)} · ${n.port}</span></div>
+  <div class="row"><span>标签 / 端口</span><span>${esc(n.tag)}${n.port?' · '+n.port:''}</span></div>
   <div class="row"><span>出站</span><span>${n.bind==='direct'?'直连':esc(n.bind)}</span></div>
-  <div class="row"><span>用户</span><span>${n.multi?(n.users.length?`${n.active_users} 启用 / ${n.users.length} 分配`:'<span class="mut">仅原有用户</span>'):'<span class="mut">不支持多用户</span>'}</span></div>
   <div class="row"><span>累计流量</span><span class="num">↓ ${fmtB(n.down)} · ↑ ${fmtB(n.up)}</span></div>
   ${n.uri?`<div class="uri" onclick="cp(this.textContent)" title="点击复制">${esc(n.uri)}</div>`:''}
   <div class="acts"><button class="btn2" onclick="editNode('${encodeURIComponent(n.tag)}')">编辑</button>
   <button class="btn2" onclick="bindDlg('${encodeURIComponent(n.tag)}','${encodeURIComponent(n.bind)}')">绑定出站</button>
   <button class="btnd" onclick="delIn('${encodeURIComponent(n.tag)}')">删除</button></div></div>`).join(''):'<div class="empty">还没有节点，点上方添加</div>'}
 
-// 节点弹窗：按 s-ui 分「服务端 / 客户端」两页
-const CLIENT_KEYS=['server','hop'];
+// 节点弹窗：统一单页表单（服务端与客户端连接项合并）
 const TRKEYS=['transport','tr_path','tr_host','tr_ed'];
 function nodeModal(title,protoSel,nameVal,saveBtn){
  return `<h2>${title}</h2>
   <div class="f2"><div>${protoSel}</div><div><label>节点名称</label><input id="f-name" value="${esc(nameVal)}"></div></div>
-  <div class="mtabs"><div class="mtab active" data-t="s" onclick="mtab('s')">服务端</div><div class="mtab" data-t="c" onclick="mtab('c')">客户端</div></div>
-  <div id="mt-s"><div id="fs"></div><div id="fu"></div><div id="fa"></div></div>
-  <div id="mt-c" style="display:none"><div id="fc"></div></div>
+  <div id="fs"></div><div id="fa"></div><div id="furi"></div>
   <div class="acts">${saveBtn}<button class="btn2" onclick="closeM()">取消</button></div>`}
 function mtab(t){document.querySelectorAll('.mtab').forEach(e=>e.classList.toggle('active',e.dataset.t===t));
  document.querySelectorAll('[id^="mt-"]').forEach(e=>e.style.display=e.id==='mt-'+t?'block':'none')}
-async function fillNode(proto,gv,assigned,uri){const spec=PROTOS[proto];
- if(spec.needs_cert&&!CERTS.length){const cr=await api('/certs');CERTS=cr.certs||[]}
- const sf=spec.fields.filter(f=>f.k!=='name'&&CLIENT_KEYS.indexOf(f.k)<0),cf=spec.fields.filter(f=>CLIENT_KEYS.indexOf(f.k)>=0);
+async function fillNode(proto,gv,uri){const spec=PROTOS[proto];
+ const needC=spec.needs_cert||(spec.fields||[]).some(f=>f.t==='cert'||f.t==='cert_opt');
+ if(needC&&!CERTS.length){const cr=await api('/certs');CERTS=cr.certs||[]}
+ const sf=(spec.fields||[]).filter(f=>f.k!=='name');
  $('fs').innerHTML=sf.map(f=>fld(f,gv(f))).join('');
  $('fa').innerHTML=advHTML(spec,gv);
- $('fc').innerHTML=(cf.length?cf.map(f=>fld(f,gv(f))).join(''):'')
-  +`<div class="note" style="margin-top:14px">分享链接里的连接地址${spec.needs_cert?'使用证书域名':'使用上面填写的地址'}。每个用户的链接与此相同，只是凭据换成他自己的。</div>`
-  +(uri?`<label>当前分享链接（原有用户）</label><div class="uri" onclick="cp(this.textContent)">${esc(uri)}</div>`:'');
- if(!USERS){try{USERS=await api('/users')}catch(e){USERS={users:[]}}}
- const multi=['hysteria2','vless','vless-tls','trojan','anytls','tuic','vmess','hysteria','naive','socks','mixed','http'].indexOf(proto)>=0;
- const us=USERS.users||[];
- $('fu').innerHTML=`<label>用户 <span class="hint">节点原有的用户始终保留；这里勾选面板里的其他用户</span></label>`+
-  (!multi?`<div class="alert" style="margin:0">${esc(spec.label)} 不支持多用户：开启后原有链接会失效</div>`
-  :us.length?`<div class="chkbox">${us.map(u=>`<label class="chk"><input type="checkbox" class="nu" value="${esc(u.name)}" ${assigned.indexOf(u.name)>=0?'checked':''}>
-    <span>${esc(u.name)}</span><i>${u.group?esc(u.group)+' · ':''}${u.active?'启用':(u.expired?'已过期':'已停用')}</i></label>`).join('')}</div>`
-  :`<div class="mut" style="font-size:12.5px">还没有用户，可在「用户」页添加</div>`)}
-function pickedUsers(){const e=document.querySelectorAll('.nu');return e.length||document.querySelector('#fu .chkbox')?[...e].filter(x=>x.checked).map(x=>x.value):undefined}
+ $('furi').innerHTML=uri?`<label style="margin-top:14px">当前分享链接 <span class="hint">点击复制</span></label><div class="uri" onclick="cp(this.textContent)">${esc(uri)}</div>`:'';
+ bindDynamicFields(proto)}
+function bindDynamicFields(proto){
+ const cm=$('f-camo_mode');
+ if(cm){const sync=()=>{const loc=cm.value.startsWith('本地');
+   const de=$('f-dest');if(de&&de.parentElement){de.parentElement.style.display=loc?'none':''}};
+  cm.onchange=sync;sync()}
+ const mt=$('f-masq_type');
+ if(mt){const sync=()=>{const pr=mt.value.startsWith('反代');
+   const me=$('f-masq');if(me&&me.parentElement){me.parentElement.style.display=pr?'':'none'}};
+  mt.onchange=sync;sync()}
+ const fl=$('f-flow');
+ if(fl){const sync=()=>{const vis=!fl.value.startsWith('无');
+   const mx=$('f-mux');if(mx){mx.disabled=vis;if(vis)mx.checked=false}};
+  fl.onchange=sync;sync()}
+}
 async function newNode(){const opts=Object.entries(PROTOS).map(([k,v])=>`<option value="${k}">${esc(v.label)}</option>`).join('');
- USERS=null;
  openM(nodeModal('添加节点',`<label>协议</label><select id="proto" onchange="renderF()">${opts}</select>`,'',`<button onclick="saveNode(this)">创建</button>`),1);renderF()}
 async function renderF(){const p=$('proto').value,spec=PROTOS[p];
  const a=await api('/autofill');const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
  $('f-name').value=(spec.fields.find(f=>f.k==='name')||{}).d||'';
- await fillNode(p,gv,[],'')}
+ await fillNode(p,gv,'')}
 async function editNode(t0){const t=decodeURIComponent(t0);
  const d=await api('/inbound-detail/'+encodeURIComponent(t));
  if(!d.ok)return msg(d.msg||'读取失败');
  const spec=PROTOS[d.proto];if(!spec)return msg('未知协议');
- USERS=null;
  openM(nodeModal(`编辑节点`,`<label>协议 <span class="hint">不可更改</span></label><input value="${esc(spec.label)}" disabled>`,d.name,
   `<button onclick="saveEdit(this,'${encodeURIComponent(t)}','${d.proto}')">保存</button>`),1);
  const gv=f=>d.fields[f.k]!==undefined?String(d.fields[f.k]):(f.d||'');
  const nodes=await api('/inbounds');const n=nodes.find(x=>x.tag===t)||{};
- await fillNode(d.proto,gv,d.users||[],n.uri||'')}
+ await fillNode(d.proto,gv,n.uri||'')}
 function fld(f,v){v=v===undefined?'':String(v);
  const h=f.h?`<span class="hint">${esc(f.h)}</span>`:'';
- if(f.t==='bool')return `<label class="chk"><input type="checkbox" id="f-${f.k}" ${v==='1'?'checked':''}><span>${esc(f.l)}</span>${f.h?`<i>${esc(f.h)}</i>`:''}</label>`;
+ if(f.t==='bool')return `<div><label class="chk"><input type="checkbox" id="f-${f.k}" ${v==='1'?'checked':''}><span>${esc(f.l)}</span>${f.h?`<i>${esc(f.h)}</i>`:''}</label></div>`;
  if(f.t==='cert'){const o=CERTS.map(c=>`<option value="${esc(c.domain)}" ${c.domain===v?'selected':''}>${esc(c.domain)}</option>`).join('');
-  return `<label>${esc(f.l)}${h}</label>`+(CERTS.length?`<select id="f-${f.k}">${o}</select>`:`<div class="alert">无可用证书，请先到「证书」页申请</div>`)}
- if(f.t==='select')return `<label>${esc(f.l)}${h}</label><select id="f-${f.k}">${f.opts.map(o=>`<option ${o===v?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
- if(f.t==='dest')return `<label>${esc(f.l)} <a href="javascript:;" onclick="scanDest()">⚡ 扫描可用目标</a></label>
-  <input id="f-${f.k}" type="text" value="${esc(v)}"><div id="scanres"></div>`;
- return `<label>${esc(f.l)}${h}</label><input id="f-${f.k}" type="${f.t}" value="${esc(v)}">`}
+  return `<div><label>${esc(f.l)}${h}</label>`+(CERTS.length?`<select id="f-${f.k}">${o}</select>`:`<div class="alert">无可用证书，请先到「证书」页申请</div>`)+`</div>`}
+ if(f.t==='cert_opt'){const o=`<option value="">不使用证书</option>`+CERTS.map(c=>`<option value="${esc(c.domain)}" ${c.domain===v?'selected':''}>${esc(c.domain)}</option>`).join('');
+  return `<div><label>${esc(f.l)}${h}</label><select id="f-${f.k}">${o}</select></div>`}
+ if(f.t==='select')return `<div><label>${esc(f.l)}${h}</label><select id="f-${f.k}">${f.opts.map(o=>`<option ${o===v?'selected':''}>${esc(o)}</option>`).join('')}</select></div>`;
+ if(f.t==='dest')return `<div><label>${esc(f.l)} <a href="javascript:;" onclick="scanDest()">⚡ 扫描可用目标</a></label>
+  <input id="f-${f.k}" type="text" value="${esc(v)}"><div id="scanres"></div></div>`;
+ return `<div><label>${esc(f.l)}${h}</label><input id="f-${f.k}" type="${f.t}" value="${esc(v)}"></div>`}
 function advHTML(spec,gv){const a=spec.adv||[];if(!a.length)return '';
  const perf=a.filter(f=>TRKEYS.indexOf(f.k)<0),tr=a.filter(f=>TRKEYS.indexOf(f.k)>=0);
  let out='';
@@ -3966,117 +4101,62 @@ async function scanDest(){const box=$('scanres');
 function pickDest(h){$('f-dest').value=h;$('scanres').innerHTML='';msg('已选用 '+h,1)}
 async function saveNode(b){const p=$('proto').value;const fs=collectF(PROTOS[p]);
  b.disabled=true;b.textContent='创建中…';
- const r=await api('/inbounds','POST',{proto:p,fields:fs,users:pickedUsers()});
+ const r=await api('/inbounds','POST',{proto:p,fields:fs});
  b.disabled=false;b.textContent='创建';
  if(r.ok){closeM();msg('节点已创建',1);loadIn();refresh()}else msg(r.msg)}
 async function saveEdit(b,t0,proto){const t=decodeURIComponent(t0);const fs=collectF(PROTOS[proto]);
  b.disabled=true;b.textContent='保存中…';
- const r=await api('/inbound-edit/'+encodeURIComponent(t),'POST',{proto,fields:fs,users:pickedUsers()});
+ const r=await api('/inbound-edit/'+encodeURIComponent(t),'POST',{proto,fields:fs});
  b.disabled=false;b.textContent='保存';
  if(r.ok){closeM();msg('已保存，客户端需重新拉订阅',1);loadIn();refresh()}else msg(r.msg)}
-async function delIn(t0){const t=decodeURIComponent(t0);if(!confirm('删除节点 '+t+'？分配给它的用户会自动解除。'))return;
+async function delIn(t0){const t=decodeURIComponent(t0);if(!confirm('删除节点 '+t+'？'))return;
  const r=await api('/inbounds/'+encodeURIComponent(t),'DELETE');
  if(r.ok){msg('已删除',1);loadIn();refresh()}else msg(r.msg)}
 
-// ════════ 用户（参照 s-ui Clients）════════
-let UF={q:'',g:'-',s:''},USEL=new Set();
-async function loadUsers(){USERS=await api('/users');renderUsers()}
-function renderUsers(){const box=$('p-users'),d=USERS||{users:[]};const us=d.users;
- const groups=[...new Set(us.map(u=>u.group||''))].sort();
- const q=UF.q.toLowerCase();
- const list=us.filter(u=>(!q||u.name.toLowerCase().includes(q)||(u.remark||'').toLowerCase().includes(q))
-  &&(UF.g==='-'||(u.group||'')===UF.g)
-  &&(!UF.s||(UF.s==='on'&&u.active)||(UF.s==='off'&&!u.enable)||(UF.s==='exp'&&u.expired)));
- const nn=t=>{const n=(d.nodes||[]).find(x=>x.tag===t);return n?n.name:t};
- box.innerHTML=`<div class="bar"><button onclick="userDlg('')">+ 添加用户</button><button class="btn2" onclick="bulkDlg()">批量添加</button>
-  <button class="btnd" ${USEL.size?'':'disabled'} onclick="bulkDel()">删除所选${USEL.size?` (${USEL.size})`:''}</button>
-  <span class="sp"></span>
-  <input placeholder="搜索用户名 / 备注" value="${esc(UF.q)}" oninput="UF.q=this.value;renderUsers();this.focus();this.setSelectionRange(this.value.length,this.value.length)" style="width:170px">
-  <select onchange="UF.g=this.value;renderUsers()"><option value="-">全部分组</option>${groups.map(g=>`<option value="${esc(g)}" ${UF.g===g?'selected':''}>${g?esc(g):'(未分组)'}</option>`).join('')}</select>
-  <select onchange="UF.s=this.value;renderUsers()"><option value="">全部状态</option><option value="on" ${UF.s==='on'?'selected':''}>生效中</option><option value="off" ${UF.s==='off'?'selected':''}>已停用</option><option value="exp" ${UF.s==='exp'?'selected':''}>已过期</option></select></div>
-  <div class="card">${us.length?`<div class="tw"><table class="tbl"><tr><th><input type="checkbox" onchange="selAll(this.checked)" ${list.length&&list.every(u=>USEL.has(u.name))?'checked':''}></th><th>用户名</th><th>启用</th><th>分组</th><th>节点</th><th>到期</th><th>创建时间</th><th>备注</th><th></th></tr>
-   ${list.map(u=>`<tr><td><input type="checkbox" ${USEL.has(u.name)?'checked':''} onchange="selU('${esc(u.name)}',this.checked)"></td>
-    <td><b>${esc(u.name)}</b>${!u.active&&u.enable&&u.expired?'':''}</td>
-    <td><label class="sw" title="${u.enable?'点击停用':'点击启用'}"><input type="checkbox" ${u.enable?'checked':''} onchange="toggleU('${esc(u.name)}',this.checked,this)"><span></span></label></td>
-    <td>${u.group?`<span class="badge b">${esc(u.group)}</span>`:'<span class="mut">—</span>'}</td>
-    <td title="${esc((u.inbounds||[]).map(nn).join('、'))}">${(u.inbounds||[]).length?`${u.inbounds.length} 个`:'<span class="mut">未分配</span>'}</td>
-    <td>${expTxt(u)}</td><td class="mut num">${fmtTs(u.created)}</td>
-    <td class="mut" style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(u.remark||'')}</td>
-    <td style="white-space:nowrap"><button class="ib" onclick="userDlg('${esc(u.name)}','l')">链接</button><button class="ib" onclick="userDlg('${esc(u.name)}')">编辑</button><button class="ib" style="color:var(--err)" onclick="delUser('${esc(u.name)}')">删除</button></td></tr>`).join('')}
-   </table></div>${list.length?'':'<div class="empty">没有符合筛选条件的用户</div>'}`
-  :'<div class="empty">还没有用户。<br>用户可以分配到多个节点，每人一个独立的订阅链接，到期自动停用。</div>'}</div>
-  <p class="mut" style="font-size:12px">停用或到期的用户会自动从节点里移除，他的订阅链接返回 404。节点建立时的原有用户不受影响。</p>`}
-function selU(n,v){v?USEL.add(n):USEL.delete(n);renderUsers()}
-function selAll(v){const q=UF.q.toLowerCase();(USERS.users||[]).forEach(u=>{if(v)USEL.add(u.name);else USEL.delete(u.name)});renderUsers()}
-async function toggleU(n,on,el){const u=USERS.users.find(x=>x.name===n);if(!u)return;el.disabled=true;
- const r=await api('/user-edit/'+encodeURIComponent(n),'POST',Object.assign({},u,{enable:on}));
- msg(r.ok?(on?'已启用':'已停用'):r.msg,r.ok);loadUsers()}
-async function delUser(n){if(!confirm(`删除用户 ${n}？他的订阅链接立即失效。`))return;
- const r=await api('/users/'+encodeURIComponent(n),'DELETE');msg(r.msg,r.ok);USEL.delete(n);loadUsers()}
-async function bulkDel(){const ns=[...USEL];if(!ns.length)return;if(!confirm(`删除所选 ${ns.length} 个用户？`))return;
- const r=await api('/users-del','POST',{names:ns});msg(r.msg,r.ok);USEL.clear();loadUsers()}
-function nodePicker(sel){const ns=(USERS.nodes||[]);
- if(!ns.length)return '<div class="mut" style="font-size:12.5px">还没有节点</div>';
- return `<div class="chkbox">${ns.map(n=>`<label class="chk ${n.multi?'':'dis'}"><input type="checkbox" class="un" value="${esc(n.tag)}" ${sel.indexOf(n.tag)>=0?'checked':''} ${n.multi?'':'disabled'}>
-   <span>${esc(n.name)}</span><i>${esc(n.proto)}${n.multi?'':' · 不支持多用户'}</i></label>`).join('')}</div>
-   <div style="font-size:12px;margin-top:4px"><a href="javascript:;" onclick="document.querySelectorAll('.un:not(:disabled)').forEach(e=>e.checked=true)">全选</a> / <a href="javascript:;" onclick="document.querySelectorAll('.un').forEach(e=>e.checked=false)">清空</a></div>`}
-function expField(ts){return `<label>到期时间 <span class="hint">留空为永久</span></label>
- <input type="datetime-local" id="u-exp" value="${toLocalInput(ts)}">
- <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${[['永久',0],['7 天',7],['30 天',30],['90 天',90],['半年',182],['1 年',365]].map(([l,d])=>
-  `<button class="btn2 sm" type="button" onclick="setExp(${d})">${l}</button>`).join('')}</div>`}
-function setExp(days){$('u-exp').value=days?toLocalInput(Math.floor(Date.now()/1000)+days*86400):''}
-function readExp(){const v=$('u-exp').value;return v?Math.floor(new Date(v).getTime()/1000):0}
-async function userDlg(name,tab){if(!USERS)USERS=await api('/users');
- const u=name?USERS.users.find(x=>x.name===name):null;if(name&&!u)return msg('用户不存在');
- const x=u||{enable:true,inbounds:(USERS.nodes||[]).filter(n=>n.multi).map(n=>n.tag)};
- openM(`<h2>${u?'编辑用户 · '+esc(u.name):'添加用户'}</h2>
-  ${u?`<div class="mtabs"><div class="mtab ${tab!=='l'?'active':''}" data-t="b" onclick="mtab('b')">基本</div><div class="mtab ${tab==='l'?'active':''}" data-t="l" onclick="mtab('l');userLinks('${esc(u.name)}')">链接</div></div>`:''}
-  <div id="mt-b" style="${tab==='l'?'display:none':''}">
-  <div class="f2"><div><label>用户名 <span class="hint">字母数字 . _ -</span></label><input id="u-name" value="${esc(x.name||'')}" maxlength="32"></div>
-   <div><label>分组</label><input id="u-group" value="${esc(x.group||'')}" placeholder="可选" list="u-groups"><datalist id="u-groups">${[...new Set(USERS.users.map(v=>v.group).filter(Boolean))].map(g=>`<option value="${esc(g)}">`).join('')}</datalist></div></div>
-  <label class="chk" style="margin-top:10px"><input type="checkbox" id="u-en" ${x.enable!==false?'checked':''}><span>启用</span><i>停用后立即从节点移除，订阅返回 404</i></label>
-  ${expField(x.expiry)}
-  <label>备注</label><input id="u-remark" value="${esc(x.remark||'')}" placeholder="可选">
-  <label>分配节点</label>${nodePicker(x.inbounds||[])}
-  <details ${u?'':''}><summary>凭据 · UUID 与密码（留空自动生成）</summary><div class="dbody">
-   <label>UUID <span class="hint">VLESS / VMess / TUIC 使用</span></label><input id="u-uuid" value="${esc(x.uuid||'')}" placeholder="自动生成">
-   <label>密码 <span class="hint">其余协议使用</span></label><input id="u-pass" value="${esc(x.password||'')}" placeholder="自动生成">
-   ${u?`<div class="acts"><button class="btn2 sm" onclick="resetU('${esc(u.name)}','cred')">重新生成凭据</button></div>`:''}</div></details>
-  <div class="acts"><button onclick="saveUser(this,'${esc(name||'')}')">${u?'保存':'添加'}</button><button class="btn2" onclick="closeM()">取消</button></div></div>
-  ${u?`<div id="mt-l" style="${tab==='l'?'':'display:none'}"><div class="scanning">加载中…</div></div>`:''}`,1);
- if(u&&tab==='l')userLinks(u.name)}
-async function userLinks(n){const r=await api('/user-links/'+encodeURIComponent(n));const box=$('mt-l');if(!box)return;
- if(!r.ok){box.innerHTML=`<div class="alert">${esc(r.msg)}</div>`;return}
- const u=USERS.users.find(x=>x.name===n)||{};
- box.innerHTML=`${u.active?'':'<div class="alert">该用户当前未生效（已停用或已过期），订阅会返回 404，节点也不接受他的连接</div>'}
-  <label>订阅链接 <span class="hint">点击复制 · 只包含分配给他的节点</span></label>
-  <div class="uri" onclick="cp(this.textContent)">${esc(r.sub)}</div>
-  <div class="acts"><button class="btn2 sm" onclick="window.open('${esc(r.sub)}?plain=1')">查看明文</button><button class="btn2 sm" onclick="resetU('${esc(n)}','sub')">更换订阅地址</button></div>
-  <label style="margin-top:16px">各节点链接（${r.links.length}）</label>
-  ${r.links.length?r.links.map(l=>`<div style="margin-top:8px;font-size:12.5px;color:var(--tx2)">${esc(l.name)} <span class="mut">${esc(l.tag)}</span></div><div class="uri" style="margin-top:4px" onclick="cp(this.textContent)">${esc(l.uri)}</div>`).join('')
-   :'<div class="mut" style="font-size:12.5px">没有分配支持多用户的节点</div>'}`}
-async function saveUser(b,old){const ins=[...document.querySelectorAll('.un:checked')].map(e=>e.value);
- const body={name:$('u-name').value.trim(),group:$('u-group').value.trim(),enable:$('u-en').checked,expiry:readExp(),
-  remark:$('u-remark').value.trim(),inbounds:ins,uuid:$('u-uuid').value.trim(),password:$('u-pass').value.trim()};
- b.disabled=true;
- const r=old?await api('/user-edit/'+encodeURIComponent(old),'POST',body):await api('/users','POST',body);
- b.disabled=false;
- if(r.ok){closeM();msg(r.msg,1);loadUsers()}else msg(r.msg)}
-async function resetU(n,what){if(!confirm(what==='sub'?'更换订阅地址后旧地址立即失效，确定？':'重新生成 UUID 和密码？他需要重新拉订阅才能继续使用。'))return;
- const r=await api('/user-reset/'+encodeURIComponent(n),'POST',{what});msg(r.msg,r.ok);
- if(r.ok){USERS=await api('/users');if(what==='sub')userLinks(n);else{closeM();renderUsers()}}}
-function bulkDlg(){openM(`<h2>批量添加用户</h2>
-  <div class="f3"><div><label>数量</label><input id="b-n" type="number" min="1" max="200" value="10"></div>
-   <div><label>用户名前缀</label><input id="b-p" value="user"></div><div><label>起始编号</label><input id="b-s" type="number" value="1"></div></div>
-  <p class="mut" style="font-size:12px;margin-top:6px">将生成 user1、user2…，已存在的名字自动跳过</p>
-  <label>分组</label><input id="u-group" placeholder="可选">
-  ${expField(0)}
-  <label>分配节点</label>${nodePicker((USERS.nodes||[]).filter(n=>n.multi).map(n=>n.tag))}
-  <div class="acts"><button onclick="saveBulk(this)">添加</button><button class="btn2" onclick="closeM()">取消</button></div>`,1)}
-async function saveBulk(b){b.disabled=true;
- const r=await api('/users-bulk','POST',{count:+$('b-n').value,prefix:$('b-p').value.trim(),start:+$('b-s').value,
-  group:$('u-group').value.trim(),expiry:readExp(),inbounds:[...document.querySelectorAll('.un:checked')].map(e=>e.value)});
- b.disabled=false;if(r.ok){closeM();msg(r.msg,1);loadUsers()}else msg(r.msg)}
+// ════════ 伪装网站（Reality + Hysteria2 共用）════════
+async function loadCamo(){const box=$('p-camo');
+ box.innerHTML='<div class="card"><div class="scanning">加载中…</div></div>';
+ const [c,cr]=await Promise.all([api('/camo'),api('/certs')]);
+ CERTS=cr.certs||[];
+ const certOpts=`<option value="">不绑定域名（仅 Hysteria2 静态伪装）</option>`
+  +CERTS.map(x=>`<option value="${esc(x.domain)}" ${x.domain===c.domain?'selected':''}>${esc(x.domain)}</option>`).join('');
+ const tplOpts=(c.templates||[]).map(t=>`<option value="${esc(t.k)}" ${t.k===c.template?'selected':''}>${esc(t.l)}</option>`).join('');
+ box.innerHTML=`<div class="note">部署一套本地静态伪装网站，<b>Reality</b> 和 <b>Hysteria2</b> 可直接共用同一站点：<br>
+  · <b>Hysteria2</b>：新建节点时伪装方式选「本地伪装网站」，直接从 <code>${esc(c.dir)}</code> 返回真实网页（HTTP/3）。<br>
+  · <b>Reality / AnyTLS-Reality / Trojan-Reality</b>：绑定证书域名后，nginx 监听 <code>127.0.0.1:${c.https_port}</code>（TLS 1.3 + HTTP/2），不占公网 80/443；新建节点时选「本地伪装网站」，外界访问你域名 443 端口时看到的和 Hysteria2 完全一致！</div>
+  <div class="grid2">
+   <div class="card"><h3>运行状态 ${c.enabled?'<span class="badge g">已启用</span>':'<span class="badge">未启用</span>'}</h3>
+    <div class="row"><span>静态目录</span><span><code>${esc(c.dir)}</code> · ${c.has_files?'<b style="color:var(--ok)">已生成</b>':'<span class="mut">未生成</span>'}</span></div>
+    <div class="row"><span>绑定域名 (Reality)</span><span>${c.domain?`<b>${esc(c.domain)}</b>`:'<span class="mut">未绑定</span>'}</span></div>
+    <div class="row"><span>nginx 状态</span><span>${c.nginx_installed?(c.nginx_active?'<b style="color:var(--ok)">运行中</b>':'<span style="color:var(--warn)">未运行</span>'):'<span class="mut">未安装（启用并选域名时自动安装）</span>'}</span></div>
+    <div class="row"><span>本地 TLS 1.3 + H2</span><span>${c.https_ok?`<b style="color:var(--ok)">127.0.0.1:${c.https_port} 正常</b>`:'<span class="mut">未监听</span>'}</span></div>
+    <div class="row"><span>本地 HTTP (回落)</span><span>${c.http_ok?`<b style="color:var(--ok)">127.0.0.1:${c.http_port} 正常</b>`:'<span class="mut">未监听</span>'}</span></div>
+    ${c.enabled?`<div class="acts"><button class="btnd" onclick="disableCamo()">停用伪装网站</button></div>`:''}
+   </div>
+   <div class="card"><h3>伪装站配置</h3>
+    <label>证书域名 <span class="hint">Reality 共用必选；请先在「证书」页申请</span></label>
+    <select id="cm-dom">${certOpts}</select>
+    <div class="f2">
+     <div><label>站点模板</label><select id="cm-tpl">${tplOpts}</select></div>
+     <div><label>网站标题 <span class="hint">留空用模板默认</span></label><input id="cm-title" value="${esc(c.title||'')}" placeholder="如 DevNotes"></div>
+    </div>
+    <div class="f2">
+     <div><label>本地 HTTPS 端口 <span class="hint">给 Reality 握手</span></label><input id="cm-sp" type="number" value="${c.https_port||8443}"></div>
+     <div><label>本地 HTTP 端口 <span class="hint">给 Trojan 回落</span></label><input id="cm-hp" type="number" value="${c.http_port||8088}"></div>
+    </div>
+    <details><summary>自定义 index.html（可选，留空用上方模板）</summary><div class="dbody">
+     <textarea id="cm-html" rows="6" placeholder="<!doctype html>..."></textarea>
+    </div></details>
+    <div class="acts"><button onclick="saveCamo(this)">保存并部署</button></div>
+   </div>
+  </div>`}
+async function saveCamo(b){b.disabled=true;b.textContent='部署中…';
+ const r=await api('/camo','POST',{enabled:true,domain:$('cm-dom').value,template:$('cm-tpl').value,
+  title:$('cm-title').value.trim(),https_port:+$('cm-sp').value||8443,http_port:+$('cm-hp').value||8088,
+  custom_html:$('cm-html')?$('cm-html').value:''});
+ b.disabled=false;b.textContent='保存并部署';msg(r.msg,r.ok);if(r.ok)loadCamo()}
+async function disableCamo(){if(!confirm('停用本地伪装网站？使用本地伪装的 Reality 节点需改回外部网站模式。'))return;
+ const r=await api('/camo','POST',{enabled:false});msg(r.msg,r.ok);if(r.ok)loadCamo()}
 
 // ════════ 出站 / 证书 / 订阅 / 版本 / 日志（沿用原逻辑）════════
 async function loadOut(){OUTS=await api('/outbounds');
@@ -4563,7 +4643,7 @@ async function loadSet(){let d={};try{d=await api('/dashboard')}catch(e){}
  const st=d.stats||{};
  $('p-set').innerHTML=`<div class="grid2">
   <div class="card"><h3>备份与恢复</h3>
-   <p class="mut" style="font-size:12.5px;margin-bottom:6px">备份包含 sing-box 配置、节点信息、用户和订阅地址；不含面板登录密码和证书文件。</p>
+   <p class="mut" style="font-size:12.5px;margin-bottom:6px">备份包含 sing-box 配置、节点信息、伪装站设置和订阅地址；不含面板登录密码和证书文件。</p>
    <div class="acts"><button onclick="doBackup()">下载备份</button>
     <label class="btn2" style="display:inline-block;margin:0;padding:8px 15px;border-radius:var(--r2);cursor:pointer;font-size:13.5px;color:var(--tx)">从文件恢复…<input type="file" accept=".json,application/json" style="display:none" onchange="doRestore(this)"></label></div></div>
   <div class="card"><h3>流量统计 ${st.disabled?'<span class="badge">已关闭</span>':'<span class="badge g">已开启</span>'}</h3>
@@ -4582,7 +4662,7 @@ async function doBackup(){const r=await fetch(BASE+'/api/backup',{headers:{'X-To
 async function doRestore(inp){const f=inp.files[0];inp.value='';if(!f)return;let bk;
  try{bk=JSON.parse(await f.text())}catch(e){return msg('文件不是有效的 JSON')}
  if(!bk||bk.app!=='sb-panel')return msg('不是本面板导出的备份文件');
- if(!confirm(`用 ${bk.time||'该'} 的备份覆盖当前配置？\n\n节点 ${(bk.config.inbounds||[]).length} 个，用户 ${((bk.users||{}).users||[]).length} 个。会重启 sing-box，失败自动回滚。`))return;
+ if(!confirm(`用 ${bk.time||'该'} 的备份覆盖当前配置？\n\n节点 ${(bk.config.inbounds||[]).length} 个。会重启 sing-box，失败自动回滚。`))return;
  msg('恢复中…',1);const r=await api('/restore','POST',{backup:bk});msg(r.msg,r.ok);if(r.ok){refresh();loadSet()}}
 async function toggleStats(on){if(!on&&!confirm('关闭后首页不再显示节点流量和连接数，确定？'))return;
  const r=await api('/stats-toggle','POST',{on:!!on});msg(r.msg,r.ok);loadSet()}
@@ -4658,11 +4738,22 @@ class QuietMixin:
         pass
 
 
+NGINX_404_HTML = (
+    b"<html>\r\n<head><title>404 Not Found</title></head>\r\n"
+    b"<body>\r\n<center><h1>404 Not Found</h1></center>\r\n"
+    b"<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+)
+
+
 class Handler(QuietMixin, BaseHTTPRequestHandler):
-    server_version = "sb-panel"
+    server_version = "nginx"
+    sys_version = ""
     protocol_version = "HTTP/1.1"  # 复用连接：一次握手跑完整页所有 API
     disable_nagle_algorithm = True  # 小响应立即发出，省 40ms
     timeout = 30                  # 单个请求最长 30 秒，避免僵死占用线程
+
+    def version_string(self):
+        return "nginx"
 
     def log_message(self, *a):
         pass
@@ -4684,6 +4775,8 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", enc)
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Referrer-Policy", "no-referrer")
         if "html" in ctype:
             # 面板升级后立刻生效，不让浏览器拿旧界面
             self.send_header("Cache-Control", "no-store, must-revalidate")
@@ -4746,22 +4839,21 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
         return self._guard(self._do_DELETE)
 
     def _do_GET(self):
-
-        # 健康检查免鉴权：出问题时往往正是登录不进去的时候
-        if self._strip_base(urllib.parse.urlparse(self.path).path) == "/api/health":
-            return self._send(200, api_health())
         raw = urllib.parse.urlparse(self.path).path
+        # /__ping 仅限本机 watchdog 探测，公网访问一律返回伪装 404，不暴露特征
         if raw == "/__ping":
-            return self._send(200, b"pong", "text/plain")
+            if self.client_address[0] in ("127.0.0.1", "::1"):
+                return self._send(200, b"pong", "text/plain")
+            return self._send(404, NGINX_404_HTML, "text/html")
         p = self._strip_base(raw)
         if p is None:
-            return self._send(404, b"404 Not Found", "text/plain")
+            return self._send(404, NGINX_404_HTML, "text/html")
         if p in ("/", "/index.html"):
             base = load_json(PANEL_CFG, {}).get("path", "") or ""
             base = ("/" + base.strip("/")) if base else ""
             return self._send(200, HTML.replace("__BASE__", base).encode(), "text/html")
         if not p.startswith("/api/"):
-            return self._send(404, {"ok": False})
+            return self._send(404, NGINX_404_HTML, "text/html")
         if not self._auth():
             return self._send(401, {"ok": False, "msg": "未登录"})
         # 证书任务状态：不加锁，避免申请期间面板卡死
@@ -4785,6 +4877,8 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                 return self._send(200, PROTOCOLS)
             if p == "/api/health":
                 return self._send(200, api_health())
+            if p == "/api/camo":
+                return self._send(200, camo_status())
             if p == "/api/inbounds":
                 return self._send(200, api_inbounds())
             if p == "/api/outbounds":
@@ -4819,21 +4913,10 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                     fields = inbound_to_fields(ib, proto, info)   # 旧节点反推
                 return self._send(200, {"ok": True, "tag": t, "proto": proto,
                                         "fields": fields,
-                                        "port": ib.get("listen_port"),
-                                        "name": info.get("name", t),
-                                        "users": [u["name"] for u in load_users()["users"]
-                                                  if t in (u.get("inbounds") or [])]})
+                                        "port": ib.get("listen_port") or "",
+                                        "name": info.get("name", t)})
             if p == "/api/dashboard":
                 return self._send(200, api_dashboard())
-            if p == "/api/users":
-                return self._send(200, api_users())
-            if p.startswith("/api/user-links/"):
-                n = urllib.parse.unquote(p[len("/api/user-links/"):])
-                u = next((x for x in load_users()["users"] if x["name"] == n), None)
-                if not u:
-                    return self._send(200, {"ok": False, "msg": "用户不存在"})
-                return self._send(200, {"ok": True, "links": user_links(u),
-                                        "sub": sub_base_url() + u["sub"]})
             if p == "/api/route":
                 return self._send(200, api_route_get())
             if p == "/api/dns":
@@ -4932,17 +5015,23 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
     def _do_POST(self):
         p = self._strip_base(urllib.parse.urlparse(self.path).path)
         if p is None:
-            return self._send(404, {"ok": False})
+            return self._send(404, NGINX_404_HTML, "text/html")
         b = self._body()
         if p == "/api/login":
+            cip = self.client_address[0]
+            now = time.time()
+            rec = LOGIN_FAILS.get(cip)
+            if rec and rec[1] > now:
+                time.sleep(1)
+                return self._send(200, {"ok": False, "msg": "错误次数过多，请稍后再试"})
             pc = load_json(PANEL_CFG, {})
             h = hashlib.sha256((b.get("password", "") + pc.get("salt", "")).encode()).hexdigest()
-            # 旧配置没有 username 字段时不校验用户名，保证升级后仍能登录
             want_user = pc.get("username", "")
             got_user = (b.get("username") or "").strip()
-            user_ok = (not want_user) or (got_user == want_user)
-            if user_ok and h == pc.get("pwhash"):
-                now = time.time()
+            user_ok = (not want_user) or hmac.compare_digest(got_user, want_user)
+            pw_ok = hmac.compare_digest(h, pc.get("pwhash", ""))
+            if user_ok and pw_ok:
+                LOGIN_FAILS.pop(cip, None)
                 # 清理过期会话，防止长期运行内存增长
                 for k in [k for k, v in SESSIONS.items() if v <= now]:
                     SESSIONS.pop(k, None)
@@ -4952,6 +5041,10 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                 tk = secrets.token_hex(24)
                 SESSIONS[tk] = now + SESSION_TTL
                 return self._send(200, {"ok": True, "token": tk})
+            cnt = (rec[0] + 1) if rec else 1
+            LOGIN_FAILS[cip] = [cnt, (now + 900) if cnt >= 5 else 0]
+            if len(LOGIN_FAILS) > 200:
+                LOGIN_FAILS.clear()
             time.sleep(1)
             return self._send(200, {"ok": False})
         if not self._auth():
@@ -4974,22 +5067,8 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
             if p == "/api/bind":
                 okk, r = api_bind(b.get("inbound"), b.get("outbound"))
                 return self._send(200, {"ok": okk, "msg": r})
-            if p == "/api/users":
-                okk, r = api_user_save("", b, True)
-                return self._send(200, {"ok": okk, "msg": r})
-            if p.startswith("/api/user-edit/"):
-                n = urllib.parse.unquote(p[len("/api/user-edit/"):])
-                okk, r = api_user_save(n, b, False)
-                return self._send(200, {"ok": okk, "msg": r})
-            if p == "/api/users-bulk":
-                okk, r = api_users_bulk(b)
-                return self._send(200, {"ok": okk, "msg": r})
-            if p == "/api/users-del":
-                okk, r = api_user_del(b.get("names") or [])
-                return self._send(200, {"ok": okk, "msg": r})
-            if p.startswith("/api/user-reset/"):
-                n = urllib.parse.unquote(p[len("/api/user-reset/"):])
-                okk, r = api_user_reset(n, b.get("what", "sub"))
+            if p == "/api/camo":
+                okk, r = setup_camo_site(b)
                 return self._send(200, {"ok": okk, "msg": r})
             if p == "/api/route":
                 okk, r = api_route_set(b)
@@ -5134,18 +5213,18 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                 tag = urllib.parse.unquote(p[len("/api/outbounds/"):])
                 okk, m = api_del_outbound(tag)
                 return self._send(200, {"ok": okk, "msg": m})
-            if p.startswith("/api/users/"):
-                n = urllib.parse.unquote(p[len("/api/users/"):])
-                okk, m = api_user_del([n])
-                return self._send(200, {"ok": okk, "msg": m})
         return self._send(404, {"ok": False})
 
 
 class SubHandler(QuietMixin, BaseHTTPRequestHandler):
-    """订阅服务：以 text/plain 返回，浏览器内联显示而非下载"""
-    server_version = "sb-sub"
+    """订阅服务：以 text/plain 返回，浏览器内联显示而非下载；伪装为 nginx 响应头"""
+    server_version = "nginx"
+    sys_version = ""
     protocol_version = "HTTP/1.1"
     timeout = 30
+
+    def version_string(self):
+        return "nginx"
 
     def log_message(self, *a):
         pass
@@ -5174,22 +5253,17 @@ class SubHandler(QuietMixin, BaseHTTPRequestHandler):
         token = u.path.lstrip("/")
         qs = urllib.parse.parse_qs(u.query)
         real = sub_token()
-        user = None if token == real else find_user_by_sub(token)
-        # 停用或到期的用户和不存在的 token 一样返回 404，不泄露它曾经存在
-        if not token or (token != real and not (user and user_active(user))):
-            body = b"Not Found"
+        if not token or not hmac.compare_digest(token, real):
+            body = NGINX_404_HTML
             self.send_response(404)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
 
-        if user:
-            uris = [x["uri"] for x in user_links(user)]
-        else:
-            m = meta()
-            uris = [v["uri"] for v in m.values() if v.get("uri")]
+        m = meta()
+        uris = [v["uri"] for v in m.values() if v.get("uri")]
         plain = "\n".join(uris)
         # ?plain=1 返回明文，默认 base64（各客户端通用）
         content = plain if qs.get("plain") else base64.b64encode(plain.encode()).decode()
@@ -5200,11 +5274,10 @@ class SubHandler(QuietMixin, BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Disposition", "inline")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Profile-Update-Interval", "24")
-        title = f"sing-box · {user['name']}" if user else "sing-box"
-        self.send_header("Profile-Title", "base64:" + base64.b64encode(title.encode()).decode())
-        self.send_header("Subscription-Userinfo",
-                         f"upload=0; download=0; total=0; expire={int((user or {}).get('expiry') or 0)}")
+        self.send_header("Profile-Title", "base64:" + base64.b64encode(b"sing-box").decode())
+        self.send_header("Subscription-Userinfo", "upload=0; download=0; total=0; expire=0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -5268,7 +5341,6 @@ def main():
     supervise("sub_watchdog", sub_watchdog_loop)
     supervise("cert_reload", cert_reload_loop)
     supervise("cert_renew", cert_renew_loop)
-    supervise("users", users_loop)
     supervise("stats", stats_loop)
     supervise("sysmon", sys_loop)
 

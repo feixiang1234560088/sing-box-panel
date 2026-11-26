@@ -763,134 +763,516 @@ def b64(s):
 
 
 # ════════════════════════════════════════════
-# 伪装网站（Reality + Hysteria2 共用）
+# 伪装网站（Reality + Hysteria2 共用，自动生成博客名称与完整多页内容）
 # ════════════════════════════════════════════
 CAMO_TEMPLATES = {
-    "blog": {
-        "label": "个人技术博客（简洁极客风）",
-        "title": "DevNotes — Systems & Infrastructure",
-        "subtitle": "Notes on Linux networking, distributed systems, and reliable engineering.",
-        "nav": [("Articles", "#articles"), ("Projects", "#projects"), ("About", "/about.html")],
-        "hero_h": "Engineering notes on performance & reliability.",
-        "hero_p": "Occasional essays about kernel networking, storage engines, observability, and building maintainable services.",
-        "cards": [
-            ("Understanding Linux Socket Buffers & BBR", "2026-10-14 · Networking",
-             "A practical look at tcp_rmem, fq pacing, and avoiding bufferbloat on high-BDP paths."),
-            ("Zero-Downtime TLS Certificate Rotation", "2026-09-28 · Security",
-             "How modern HTTP/2 and HTTP/3 servers reload ECDSA chains without dropping live connections."),
-            ("Minimalist Observability Without Heavy Agents", "2026-08-19 · Operations",
-             "Collecting /proc metrics and Netfilter byte counters with negligible CPU overhead."),
-        ],
-    },
-    "cloud": {
-        "label": "云服务 / SaaS 主页（企业官网风）",
-        "title": "Northstar Edge — Global Static Delivery",
-        "subtitle": "Fast, predictable edge hosting for static applications and documentation.",
-        "nav": [("Platform", "#articles"), ("Status", "#projects"), ("Company", "/about.html")],
-        "hero_h": "Predictable edge infrastructure for modern web teams.",
-        "hero_p": "Deploy static assets, API gateways, and documentation globally with TLS 1.3 and HTTP/3 enabled by default.",
-        "cards": [
-            ("TLS 1.3 & HTTP/3 Everywhere", "Core Platform",
-             "Automatic ECDSA certificates with strict cipher suites and 0-RTT protection across all edge PoPs."),
-            ("99.98% Regional Availability", "Reliability",
-             "Multi-homed upstream routing with automated health checks and graceful failover."),
-            ("Simple Configuration", "Developer Experience",
-             "Declarative routing rules, immutable deployments, and instant rollbacks."),
-        ],
-    },
-    "portfolio": {
-        "label": "个人作品集 / 简历主页",
-        "title": "Alex Chen — Software Engineer",
-        "subtitle": "Backend & systems engineer focusing on Go, Rust, and cloud-native tooling.",
-        "nav": [("Work", "#articles"), ("Writing", "#projects"), ("Contact", "/about.html")],
-        "hero_h": "Building quiet, dependable software.",
-        "hero_p": "I design networked services, CLI tools, and data pipelines. Currently exploring QUIC transport and WebAssembly runtimes.",
-        "cards": [
-            ("tinybench", "Rust · Open Source",
-             "A lightweight HTTP/1.1 & HTTP/2 latency benchmark tool with HDR histogram output."),
-            ("logtail-ui", "TypeScript · Tooling",
-             "Browser-based structured log viewer with instant regex filtering and zero backend state."),
-            ("netprobe", "Go · Networking",
-             "Active TLS handshake and ALPN diagnostics utility for operations teams."),
-        ],
-    },
+    "blog":     {"label": "现代个人博客（清爽两栏 · 仿 Loveteemo，推荐）"},
+    "magazine": {"label": "极客技术志（暗色卡片流）"},
+    "minimal":  {"label": "极简阅读风（单栏专注排版）"},
 }
 
+_CAMO_NAMES = [
+    ("青禾小筑", "清禾", "记录代码、效率工具与日常碎片，保持好奇与耐心。"),
+    ("松风手记", "松风", "后端折腾笔记、前端细节打磨，偶尔写点生活随笔。"),
+    ("拾光笔记", "拾光", "写给未来自己的技术备忘录与阅读摘录。"),
+    ("晚风日志", "晚风", "全栈开发、开源工具整理与独立思考空间。"),
+    ("星野技术站", "星野", "关注 Linux、Web 性能与实用桌面小工具。"),
+    ("浅夏代码铺", "浅夏", "用简洁的代码解决日常问题，分享折腾过程。"),
+    ("云端漫步", "云舒", "探索分布式系统、前端交互与效率工作流。"),
+    ("林深笔记", "林深", "慢下来写字，沉淀技术实践与读书笔记。"),
+    ("微光实验室", "微光", "独立开发者自留地：开源项目、技术文章与小工具。"),
+    ("南山物语", "南山", "程序员的周末随笔、工程实践与数码体验。"),
+    ("墨白开发录", "墨白", "专注 Web 架构、自动化脚本与极简审美。"),
+    ("知秋杂记", "知秋", "一半写技术复盘，一半记人间烟火。"),
+]
 
-def _render_camo_files(tpl_key, site_title="", domain=""):
-    tpl = CAMO_TEMPLATES.get(tpl_key) or CAMO_TEMPLATES["blog"]
-    title = (site_title or "").strip() or tpl["title"]
-    brand = title.split("—")[0].strip() or title
-    year = time.strftime("%Y")
-    nav_html = "".join(f'<a href="{href}">{lbl}</a>' for lbl, href in tpl["nav"])
-    cards_html = "".join(
-        f'<article class="card"><div class="meta">{meta_}</div><h3>{h}</h3><p>{desc}</p></article>'
-        for h, meta_, desc in tpl["cards"]
+_CAMO_PALETTES = [
+    ("#2563eb", "#0ea5e9"),   # 晴空蓝
+    ("#059669", "#14b8a6"),   # 翡翠绿
+    ("#4f46e5", "#7c3aed"),   # 靛青紫
+    ("#0284c7", "#38bdf8"),   # 湖水蓝
+    ("#d97706", "#f59e0b"),   # 琥珀橙
+    ("#e11d48", "#fb7185"),   # 绯红粉
+]
+
+_CAMO_POSTS = [
+    {
+        "title": "Nginx 静态站点性能调优：从 HTTP/2 到缓存策略实践",
+        "cat": "技术分享", "tags": ["Nginx", "Linux", "性能优化"],
+        "summary": "记录一次个人博客迁移后的 Nginx 配置精简过程，涵盖 TLS 1.3 会话复用、Brotli/Gzip 压缩、强缓存与精简 worker 内存占用的实测数据。",
+        "body": [
+            ("p", "很多个人站点在一开始直接套用网上搜来的大段配置，结果内存占了上百兆，真正用上的指令不到三分之一。最近重新整理了博客的静态部署方案，核心目标只有两个：首屏够快、常驻内存够低。"),
+            ("h2", "1. 精简 Worker 与连接配置"),
+            ("p", "对于日均几千访问的个人博客，将 worker_processes 设为 1 往往比 auto 更省资源，配合 epoll 事件模型足以轻松应对上千并发连接。"),
+            ("code", "worker_processes 1;\nevents {\n    worker_connections 1024;\n    multi_accept on;\n}\nhttp {\n    sendfile on;\n    tcp_nopush on;\n    keepalive_timeout 30;\n    server_tokens off;\n}"),
+            ("h2", "2. 静态资源缓存与压缩"),
+            ("p", "HTML 页面采用短缓存配合 ETag 校验，CSS/SVG/字体文件则直接拉满 30 天强缓存。实测调整后首页完整加载耗时从 340ms 降到了 75ms，常驻 RSS 稳定在 4MB 左右。"),
+        ],
+    },
+    {
+        "title": "用纯 CSS 实现丝滑的深色模式与响应式两栏布局",
+        "cat": "前端设计", "tags": ["CSS", "前端", "暗黑模式"],
+        "summary": "不依赖任何 UI 框架，仅用 CSS 变量、Grid 与 prefers-color-scheme 实现自动跟随系统且支持手动切换的博客主题架构。",
+        "body": [
+            ("p", "这几年写博客越来越倾向于做减法。去掉沉重的前端打包框架和第三方字体 CDN 后，不仅页面打开瞬间完成，维护起来也轻松很多。"),
+            ("h2", "语义化颜色变量"),
+            ("p", "比起给每个元素写死色值，定义一套 --bg、--card、--fg、--mut、--line 变量是性价比最高的做法。切换主题时只需要改根节点的 data-theme 属性即可。"),
+            ("code", ":root { --bg: #f6f8fb; --card: #ffffff; --fg: #1e293b; }\n:root[data-theme='dark'] { --bg: #0f172a; --card: #1e293b; --fg: #e2e8f0; }"),
+            ("h2", "移动端自适应要点"),
+            ("p", "主栏与侧边栏使用 grid-template-columns: minmax(0, 1fr) 290px，在 860px 以下自动折为单栏。注意一定要给主栏加 minmax(0, 1fr)，否则长代码块会把整个布局撑爆。"),
+        ],
+    },
+    {
+        "title": "SQLite 在轻量 Web 项目中的正确打开方式：WAL 模式与备份",
+        "cat": "技术分享", "tags": ["SQLite", "数据库", "后端"],
+        "summary": "个人项目其实很少需要专门维护 MySQL。开启 WAL 模式并合理设置 busy_timeout 后，单文件 SQLite 也能稳稳撑住高并发读写。",
+        "body": [
+            ("p", "过去做小工具总习惯先起一个数据库容器，后来发现运维成本远高于业务本身。换用 SQLite 之后，整个服务只有一个二进制和一个 .db 文件，迁移就是一次 scp。"),
+            ("h2", "必开的几个 PRAGMA 参数"),
+            ("p", "默认的 rollback journal 模式在并发写入时容易遇到 database is locked，切换到 WAL 模式可以让读操作完全不阻塞写操作。"),
+            ("code", "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA cache_size = -16000;"),
+            ("h2", "在线热备份"),
+            ("p", "千万不要在程序运行时直接 cp 数据库文件，推荐使用 sqlite3 的 .backup 命令或 VACUUM INTO，可以在不停服的情况下导出完整一致的快照。"),
+        ],
+    },
+    {
+        "title": "打造零依赖的个人效率脚本集：我的日常 Shell 习惯",
+        "cat": "效率工具", "tags": ["Shell", "Linux", "效率"],
+        "summary": "整理了几个常年放在 ~/bin 里的短小脚本：日志快速检索、目录体积排行、SSH 快捷别名以及定时清理残留缓存。",
+        "body": [
+            ("p", "工具越复杂越容易吃灰，反而是那些十几行的小脚本陪伴了我好几年。它们不需要安装运行时，换一台新机器三秒就能同步过去。"),
+            ("h2", "快速定位大文件与磁盘占用"),
+            ("p", "服务器告警磁盘满时，下面这条组合命令比装图形化工具快得多，能直接列出当前目录下最大的 15 个目录或文件："),
+            ("code", "du -xh --max-depth=2 /var 2>/dev/null | sort -hr | head -n 15"),
+            ("h2", "保持脚本可维护的三个原则"),
+            ("p", "第一，开头尽量加上 set -euo pipefail；第二，涉及删除操作前默认只打印预览；第三，把常用参数抽成顶部环境变量，方便在不同机器上复用。"),
+        ],
+    },
+    {
+        "title": "周末去了一趟植物园：关于慢节奏生活的一点想法",
+        "cat": "生活随笔", "tags": ["随笔", "摄影", "生活"],
+        "summary": "连续加班两周后把手机调成静音，背着相机在园子里逛了一整个下午。离开屏幕几个小时，脑子里卡了很久的思路反而自己通了。",
+        "body": [
+            ("p", "平时总觉得时间不够用，每天都在追着待办清单和消息红点跑。周六上午天气难得放晴，干脆没带电脑，坐地铁去了城郊的植物园。"),
+            ("h2", "离开信息流之后的安静"),
+            ("p", "温室里的蕨类植物和池塘边打盹的猫都很让人放松。平时在工位上盯着屏幕容易陷入局部细节，走出来吹吹风，反而能看清哪些事情其实没那么紧急。"),
+            ("p", "回来路上顺手拍了几张晚霞，晚上泡了杯乌龙茶，把积压已久的几篇技术草稿顺理成章地写完了。适当的留白本身就是效率的一部分。"),
+        ],
+    },
+    {
+        "title": "Git 工作流复盘：如何保持清晰可读的提交历史",
+        "cat": "技术分享", "tags": ["Git", "工程实践", "效率"],
+        "summary": "比起背诵复杂命令，养成小步提交、善用 interactive rebase 和规范 commit message 的习惯，能在回溯 Bug 时省下大量时间。",
+        "body": [
+            ("p", "翻看半年前的代码时，最怕看到满屏的 update、fix bug、wip。好的提交记录其实就是一份自带时间线的项目文档。"),
+            ("h2", "常用的历史整理命令"),
+            ("p", "在合并分支前，我习惯用 rebase -i 把零碎的调试提交压缩成逻辑完整的变更块："),
+            ("code", "git fetch origin\ngit rebase -i origin/main\ngit log --oneline --graph -n 12"),
+            ("h2", "用 bisect 二分定位回归问题"),
+            ("p", "当某个线上问题不知道是哪次改动引入时，git bisect 可以在几十个提交里三四步就精准锁定罪魁祸首，比肉眼翻 diff 靠谱得多。"),
+        ],
+    },
+    {
+        "title": "Python 标准库真香指南：不装第三方包也能写好小服务",
+        "cat": "技术分享", "tags": ["Python", "后端", "极简"],
+        "summary": "从 ThreadingHTTPServer、sqlite3、pathlib 到 argparse，盘点那些被低估的内置模块，以及如何用单文件脚本替代臃肿框架。",
+        "body": [
+            ("p", "写内部工具或轻量管理端时，依赖越少，半年后重新部署踩坑的概率就越低。Python 自带的标准库其实已经覆盖了绝大多数基础场景。"),
+            ("h2", "几个顺手的组合"),
+            ("p", "pathlib 处理路径比 os.path 直观太多；secrets 适合生成令牌与随机密码；而 hmac.compare_digest 可以避免字符串比对带来的时序泄露。"),
+            ("code", "from pathlib import Path\nimport secrets, hmac\n\ntoken = secrets.token_hex(16)\nok = hmac.compare_digest(token, expected)"),
+            ("p", "保持单文件零外部依赖，复制到任何一台装有 Python 3 的机器上都能直接跑起来，这种确定性非常让人安心。"),
+        ],
+    },
+    {
+        "title": "桌面效率小工具盘点：让日常开发少切十次窗口",
+        "cat": "效率工具", "tags": ["工具", "macOS", "Windows"],
+        "summary": "分享我日常高频使用的几款轻量级效率工具，涵盖快捷启动、窗口分屏、剪贴板历史以及本地 Markdown 笔记同步方案。",
+        "body": [
+            ("p", "好用的工具应该像空气一样几乎感觉不到存在，只在按下快捷键的那一秒帮你省掉繁琐的鼠标点击。"),
+            ("h2", "核心原则：本地优先、响应迅速"),
+            ("p", "我挑选小工具主要看三点：启动速度在 100ms 以内、内存占用低、数据以纯文本或 Markdown 存在本地，不绑定任何封闭云平台。"),
+            ("p", "顺便把我自己写过的几个小工具也整理进了本站的「工具」栏目，包含版本说明和基础校验信息，方便换电脑时直接下载。"),
+        ],
+    },
+    {
+        "title": "Linux 网络参数备忘：BBR 与缓冲队列的实测笔记",
+        "cat": "技术分享", "tags": ["Linux", "网络", "BBR"],
+        "summary": "记录在 Debian 12 上启用 fq + BBR 以及调整 tcp_slow_start_after_idle、tcp_notsent_lowat 后对高延迟链路吞吐与响应速度的影响。",
+        "body": [
+            ("p", "默认内核参数通常偏向局域网保守策略，在跨地区高延迟链路上往往跑不满带宽，或者在短暂停顿后重新进入慢启动导致首包变慢。"),
+            ("h2", "几项立竿见影的 sysctl 调整"),
+            ("code", "net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\nnet.ipv4.tcp_slow_start_after_idle = 0\nnet.ipv4.tcp_notsent_lowat = 16384"),
+            ("p", "调优不是参数越大越好，过大的发送缓冲反而容易引起 bufferbloat。建议每次只改一两项，并用实测延迟和抖动来验证效果。"),
+        ],
+    },
+    {
+        "title": "重读《设计心理学》：为什么好用的界面总是克制的",
+        "cat": "前端设计", "tags": ["设计", "读书", "交互"],
+        "summary": "从门把手到网页表单，重新梳理「示能」「反馈」与「心智模型」在个人项目 UI 设计中的落地细节。",
+        "body": [
+            ("p", "每次给自己的小项目改版界面，我都喜欢把《设计心理学》翻出来重看一遍。很多界面难用，并不是因为视觉不够炫，而是让用户猜下一步该点哪里。"),
+            ("h2", "减少不必要的层级与切换"),
+            ("p", "如果一个表单只有十来个字段，硬拆成多个标签页反而会增加记忆负担；把相关选项收进可折叠区域、隐藏当前不生效的联动字段，体验会立刻清爽很多。"),
+            ("p", "好的交互设计应该让用户在第一次使用时就顺理成章地完成操作，而不需要去翻说明文档。"),
+        ],
+    },
+    {
+        "title": "手冲咖啡入门记录：水温、研磨度与萃取时间的平衡",
+        "cat": "生活随笔", "tags": ["咖啡", "生活", "随笔"],
+        "summary": "从速溶换到手冲半年多，踩过过萃发苦和水感太淡的坑，整理一份适合工作日早晨三分钟搞定的稳定冲煮参数。",
+        "body": [
+            ("p", "每天早上写代码前冲一杯手冲，已经成了固定的开机仪式。其实不用买很贵的器材，把粉水比和水温稳定下来，出品就能超过大部分连锁店。"),
+            ("h2", "我的日常懒人参数"),
+            ("p", "15 克浅中烘耶加雪菲，中细研磨，91℃ 热水，总注水量 240ml。先用 30ml 闷蒸 30 秒，再分两段画圈注水，总时间控制在 2 分 10 秒左右。"),
+            ("p", "风味干净带一点柑橘酸甜，放凉后层次感会更明显。记录下来方便以后换豆子时做微调对照。"),
+        ],
+    },
+    {
+        "title": "静态站点自动化部署与证书无感续期方案",
+        "cat": "效率工具", "tags": ["自动化", "HTTPS", "运维"],
+        "summary": "用 acme.sh 配合 ECDSA 证书和定时任务实现全自动签发与重载，再也不用担心某天半夜证书过期导致网站打不开。",
+        "body": [
+            ("p", "以前手动申请证书总会在三个月后忘记续期，直到朋友提醒网站报红锁才想起来。把流程脚本化之后，这套机制已经安安静静跑了一年多。"),
+            ("h2", "为什么优先选 EC-256 证书"),
+            ("p", "相比传统的 RSA-2048，ECDSA 证书体积更小、TLS 握手计算开销更低，而且现代浏览器与系统都已全面支持。"),
+            ("code", "acme.sh --issue -d example.com --standalone --keylength ec-256\nacme.sh --install-cert -d example.com --ecc \\\n  --reloadcmd \"systemctl reload nginx\""),
+            ("p", "配合定期巡检剩余天数，把繁琐的运维工作交给机器，自己就可以专心写内容和做产品。"),
+        ],
+    },
+]
+
+_CAMO_TOOLS = [
+    ("QuickClip", "v1.4.2", "Windows / macOS", "轻量级纯文本剪贴板历史工具，支持全局快捷键唤出、正则搜索与敏感内容自动忽略，常驻内存不到 8MB。"),
+    ("MarkNote", "v2.1.0", "Web / Desktop", "本地优先的极简 Markdown 笔记小工具，支持双向链接、代码高亮、实时字数统计与一键导出静态 HTML。"),
+    ("TinyImg", "v1.0.8", "CLI / 跨平台", "批量压缩 PNG/JPEG/WebP 图片的命令行小工具，适合发布博客文章前自动瘦身配图体积。"),
+    ("NetPeek", "v0.9.5", "Linux / macOS", "单文件网络诊断小工具，快速检测域名解析、TLS 1.3 证书有效期与 HTTP/2 握手耗时。"),
+]
+
+
+def _hesc(s):
+    return (str(s or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _camo_cover_svg(idx, c1, c2, cat):
+    """为每篇文章生成独特的轻量 SVG 封面图（无外部图片依赖）"""
+    shapes = [
+        f'<circle cx="240" cy="40" r="95" fill="{c2}" opacity=".22"/><circle cx="60" cy="145" r="70" fill="{c1}" opacity=".18"/>',
+        f'<rect x="170" y="-20" width="140" height="140" rx="28" transform="rotate(22 240 50)" fill="{c2}" opacity=".2"/><circle cx="55" cy="35" r="55" fill="{c1}" opacity=".18"/>',
+        f'<path d="M0 120 Q90 60 180 110 T320 90 L320 180 L0 180 Z" fill="{c2}" opacity=".2"/><circle cx="255" cy="45" r="42" fill="{c1}" opacity=".22"/>',
+        f'<polygon points="240,10 310,140 170,140" fill="{c2}" opacity=".18"/><circle cx="70" cy="70" r="62" fill="{c1}" opacity=".16"/>',
+    ][idx % 4]
+    return (
+        f'<svg class="cover" viewBox="0 0 320 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+        f'<defs><linearGradient id="g{idx}" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{c1}" stop-opacity=".14"/><stop offset="100%" stop-color="{c2}" stop-opacity=".06"/>'
+        f'</linearGradient></defs>'
+        f'<rect width="320" height="160" fill="url(#g{idx})"/>{shapes}'
+        f'<text x="18" y="138" font-size="13" font-weight="600" fill="{c1}" opacity=".75">{_hesc(cat)}</text></svg>'
     )
-    css = (
-        ":root{--bg:#f8fafc;--fg:#0f172a;--mut:#475569;--line:#e2e8f0;--card:#ffffff;--acc:#2563eb}"
-        "@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--fg:#e2e8f0;--mut:#94a3b8;--line:#1e293b;--card:#111827;--acc:#60a5fa}}"
-        "*{box-sizing:border-box;margin:0;padding:0}"
-        "body{font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--fg)}"
-        ".wrap{max-width:860px;margin:0 auto;padding:0 24px}"
-        "header{border-bottom:1px solid var(--line);padding:18px 0;margin-bottom:44px}"
-        "header .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px}"
-        ".brand{font-weight:700;font-size:17px;color:var(--fg);text-decoration:none}"
-        "nav{display:flex;gap:20px}nav a{color:var(--mut);text-decoration:none;font-size:14px}nav a:hover{color:var(--acc)}"
-        ".hero{margin-bottom:44px}.hero h1{font-size:32px;line-height:1.25;margin-bottom:12px;letter-spacing:-.02em}"
-        ".hero p{color:var(--mut);font-size:16.5px;max-width:640px}"
-        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin-bottom:52px}"
-        ".card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}"
-        ".meta{font-size:12px;color:var(--acc);margin-bottom:6px;font-weight:600}"
-        ".card h3{font-size:16px;margin-bottom:8px;line-height:1.35}.card p{color:var(--mut);font-size:14px}"
-        "footer{border-top:1px solid var(--line);padding:24px 0 40px;color:var(--mut);font-size:13px}"
-    )
-    index_html = (
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>{title}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
-        f'<link rel="stylesheet" href="/style.css"></head><body>'
-        f'<header><div class="wrap"><a class="brand" href="/">{brand}</a><nav>{nav_html}</nav></div></header>'
-        f'<main class="wrap"><section class="hero"><h1>{tpl["hero_h"]}</h1><p>{tpl["hero_p"]}</p></section>'
-        f'<section id="articles" class="grid">{cards_html}</section></main>'
-        f'<footer><div class="wrap">&copy; {year} {brand}'
-        + (f' &middot; {domain}' if domain else '')
-        + ' &middot; All rights reserved.</div></footer></body></html>\n'
-    )
-    about_html = (
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>About — {brand}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
-        f'<link rel="stylesheet" href="/style.css"></head><body>'
-        f'<header><div class="wrap"><a class="brand" href="/">{brand}</a><nav>{nav_html}</nav></div></header>'
-        f'<main class="wrap"><section class="hero"><h1>About {brand}</h1>'
-        f'<p>{tpl["subtitle"]}</p></section>'
-        f'<div class="card"><p>This site is statically generated and served over TLS 1.3. '
-        f'For inquiries, please reach out via the contact links listed in our public repositories.</p></div>'
-        f'</main><footer><div class="wrap">&copy; {year} {brand}</div></footer></body></html>\n'
+
+
+def _render_camo_files(tpl_key, site_title="", domain="", seed=None):
+    """自动生成一套完整的多页个人博客（类似 blog.loveteemo.com），含随机名称、文章、归档、工具与关于页。
+    返回 (files_dict, meta_dict)"""
+    import random as _rnd
+    rng = _rnd.Random(seed if seed is not None else secrets.randbits(64))
+
+    auto_name, author, bio = rng.choice(_CAMO_NAMES)
+    title = (site_title or "").strip() or auto_name
+    c1, c2 = rng.choice(_CAMO_PALETTES)
+    year = int(time.strftime("%Y"))
+    run_days = rng.randint(420, 1680)
+
+    # 随机抽取 8 篇文章并生成错落有致的真实发布日期与阅读量
+    pool = list(_CAMO_POSTS)
+    rng.shuffle(pool)
+    picked = pool[:8]
+    now_ts = int(time.time())
+    day_off = rng.randint(2, 9)
+    posts = []
+    for i, p in enumerate(picked, 1):
+        ts = now_ts - day_off * 86400
+        day_off += rng.randint(14, 42)
+        dt = time.strftime("%Y-%m-%d", time.localtime(ts))
+        ym = time.strftime("%Y-%m", time.localtime(ts))
+        views = rng.randint(180, 3860)
+        mins = rng.randint(3, 8)
+        posts.append(dict(p, id=i, slug=f"post-{i}.html", date=dt, ym=ym, views=views, mins=mins))
+
+    cats = {}
+    tags = {}
+    for p in posts:
+        cats[p["cat"]] = cats.get(p["cat"], 0) + 1
+        for tg in p["tags"]:
+            tags[tg] = tags.get(tg, 0) + 1
+    hot_posts = sorted(posts, key=lambda x: x["views"], reverse=True)[:5]
+
+    avatar_ch = _hesc(author[0])
+    avatar_svg = (
+        f'<svg class="av" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">'
+        f'<defs><linearGradient id="avg" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{c1}"/><stop offset="100%" stop-color="{c2}"/></linearGradient></defs>'
+        f'<rect width="64" height="64" rx="18" fill="url(#avg)"/>'
+        f'<text x="32" y="40" text-anchor="middle" fill="#fff" font-size="26" font-weight="700">{avatar_ch}</text></svg>'
     )
     favicon = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-        '<rect width="32" height="32" rx="8" fill="#2563eb"/>'
-        '<path d="M9 16h14M16 9v14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        f'<rect width="32" height="32" rx="8" fill="{c1}"/>'
+        f'<text x="16" y="22" text-anchor="middle" fill="#fff" font-size="16" font-weight="700">{avatar_ch}</text></svg>'
     )
-    robots = "User-agent: *\nAllow: /\n"
-    return {
-        "index.html": index_html,
-        "about.html": about_html,
+
+    # 根据模板选择默认配色与版式
+    dark_default = (tpl_key == "magazine")
+    single_col = (tpl_key == "minimal")
+    css = (
+        f":root{{--acc:{c1};--acc2:{c2};--bg:#f4f6f9;--card:#ffffff;--card2:#f8fafc;--fg:#1e293b;--mut:#64748b;--line:#e5e9f0;--code:#0f172a;--sh:0 2px 12px rgba(15,23,42,.05)}}"
+        f":root[data-theme='dark']{{--bg:#0d1117;--card:#161b22;--card2:#1c2128;--fg:#e6edf3;--mut:#8b949e;--line:#262c36;--code:#090d13;--sh:0 4px 20px rgba(0,0,0,.35)}}"
+        "*{box-sizing:border-box;margin:0;padding:0}"
+        "body{font:15px/1.75 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif;background:var(--bg);color:var(--fg);transition:background .2s,color .2s}"
+        "a{color:inherit;text-decoration:none}a:hover{color:var(--acc)}"
+        ".wrap{max-width:1080px;margin:0 auto;padding:0 20px}"
+        ".hdr{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--card) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}"
+        ".hdr .wrap{display:flex;align-items:center;gap:18px;height:60px}"
+        ".brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:17px;white-space:nowrap}"
+        ".brand i{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;display:grid;place-items:center;font-style:normal;font-size:14px}"
+        ".nav{display:flex;gap:6px;flex:1;overflow-x:auto}"
+        ".nav a{padding:6px 12px;border-radius:8px;font-size:14px;color:var(--mut);font-weight:500;white-space:nowrap}"
+        ".nav a:hover,.nav a.on{background:color-mix(in srgb,var(--acc) 12%,transparent);color:var(--acc)}"
+        ".srch{display:flex;align-items:center;gap:8px}"
+        ".srch input{width:170px;padding:6px 12px;border-radius:20px;border:1px solid var(--line);background:var(--card2);color:var(--fg);font-size:13px;outline:0;transition:.15s}"
+        ".srch input:focus{border-color:var(--acc);width:210px}"
+        ".tbtn{width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:var(--card2);color:var(--fg);cursor:pointer;display:grid;place-items:center;font-size:15px}"
+        ".tbtn:hover{border-color:var(--acc)}"
+        ".notice{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:18px 0 16px;display:flex;align-items:center;gap:10px;font-size:13.5px;color:var(--mut);box-shadow:var(--sh)}"
+        ".notice b{color:var(--acc);white-space:nowrap}"
+        f".layout{{display:grid;grid-template-columns:{'minmax(0,1fr)' if single_col else 'minmax(0,1fr) 290px'};gap:20px;margin:18px 0 48px;align-items:start}}"
+        ".pills{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}"
+        ".pill{padding:5px 13px;border-radius:20px;font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--mut);cursor:pointer;transition:.15s}"
+        ".pill:hover,.pill.on{background:var(--acc);color:#fff;border-color:var(--acc)}"
+        ".post{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:16px;box-shadow:var(--sh);display:grid;grid-template-columns:220px minmax(0,1fr);transition:transform .15s,border-color .15s}"
+        ".post:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--acc) 45%,var(--line))}"
+        ".post .cover{width:100%;height:100%;min-height:150px;display:block;object-fit:cover}"
+        ".post .pb{padding:16px 20px;display:flex;flex-direction:column;gap:8px}"
+        ".post h2{font-size:17.5px;line-height:1.4;font-weight:650}"
+        ".post p{color:var(--mut);font-size:13.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}"
+        ".pmeta{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:auto;padding-top:4px;align-items:center}"
+        ".catb{padding:2px 8px;border-radius:6px;background:color-mix(in srgb,var(--acc) 12%,transparent);color:var(--acc);font-weight:600;font-size:11.5px}"
+        ".side{display:flex;flex-direction:column;gap:16px}"
+        ".scard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--sh)}"
+        ".scard h3{font-size:14.5px;font-weight:650;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}"
+        ".prof{text-align:center}.prof .av{width:64px;height:64px;margin:0 auto 10px;display:block}"
+        ".prof .aname{font-size:16px;font-weight:700}.prof .abio{font-size:13px;color:var(--mut);margin:6px 0 14px}"
+        ".pstats{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line);padding-top:12px}"
+        ".pstats div b{display:block;font-size:16px;color:var(--fg)}.pstats div span{font-size:12px;color:var(--mut)}"
+        ".hlist{list-style:none;display:flex;flex-direction:column;gap:9px;font-size:13.5px}"
+        ".hlist li{display:flex;justify-content:space-between;gap:8px;align-items:baseline}"
+        ".hlist a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hlist span{font-size:12px;color:var(--mut);flex:0 0 auto}"
+        ".tcloud{display:flex;flex-wrap:wrap;gap:6px}"
+        ".tcloud span{font-size:12px;padding:3px 10px;border-radius:14px;background:var(--card2);border:1px solid var(--line);color:var(--mut)}"
+        ".article{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px 32px;box-shadow:var(--sh)}"
+        ".article h1{font-size:24px;line-height:1.35;margin-bottom:12px}"
+        ".article .ameta{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--mut);padding-bottom:18px;margin-bottom:22px;border-bottom:1px solid var(--line)}"
+        ".article h2{font-size:18px;margin:24px 0 10px;padding-left:10px;border-left:3px solid var(--acc)}"
+        ".article p{margin-bottom:14px;font-size:15px}"
+        ".article pre{background:var(--code);color:#e2e8f0;padding:14px 16px;border-radius:10px;overflow-x:auto;font:13px/1.6 ui-monospace,Menlo,monospace;margin:14px 0 18px}"
+        ".pnav{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:24px;padding-top:18px;border-top:1px solid var(--line);font-size:13.5px}"
+        ".pnav a{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 14px;display:block}"
+        ".pnav a small{display:block;font-size:11.5px;color:var(--mut)}"
+        ".cmt{margin-top:20px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 24px;box-shadow:var(--sh)}"
+        ".cmt h3{font-size:15px;margin-bottom:12px}.cmt textarea,.cmt input{width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card2);color:var(--fg);font:inherit;margin-bottom:10px}"
+        ".cmt button{background:var(--acc);color:#fff;border:0;padding:8px 18px;border-radius:8px;cursor:pointer;font-size:13.5px}"
+        ".tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}"
+        ".tcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--sh);display:flex;flex-direction:column;gap:10px}"
+        ".tcard h3{font-size:16.5px;display:flex;align-items:center;justify-content:space-between}"
+        ".tcard p{font-size:13.5px;color:var(--mut)}"
+        ".arch-m{font-size:16px;font-weight:700;margin:18px 0 10px;color:var(--acc)}"
+        ".arch-item{display:flex;gap:14px;padding:9px 12px;border-radius:8px;border-bottom:1px dashed var(--line);align-items:baseline}"
+        ".arch-item time{font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}"
+        "footer{border-top:1px solid var(--line);padding:24px 0 36px;color:var(--mut);font-size:13px;text-align:center}"
+        "@media(max-width:860px){.layout{grid-template-columns:1fr}.post{grid-template-columns:1fr}.post .cover{height:140px}.srch input{width:120px}.article{padding:20px 18px}.pnav{grid-template-columns:1fr}}"
+    )
+
+    js = (
+        f"(function(){{const r=document.documentElement,k='theme';let t=localStorage.getItem(k)||'{'dark' if dark_default else 'light'}';"
+        "const apply=()=>{r.setAttribute('data-theme',t);const b=document.getElementById('tbtn');if(b)b.textContent=t==='dark'?'☀️':'🌙'};"
+        "apply();window.toggleTheme=()=>{t=t==='dark'?'light':'dark';localStorage.setItem(k,t);apply()};"
+        "const q=document.getElementById('q');let curCat='';"
+        "const filt=()=>{const kw=(q?q.value:'').trim().toLowerCase();document.querySelectorAll('.post').forEach(el=>{"
+        "const okC=!curCat||el.dataset.cat===curCat;const okQ=!kw||el.textContent.toLowerCase().includes(kw);"
+        "el.style.display=(okC&&okQ)?'':'none'})};"
+        "if(q)q.addEventListener('input',filt);"
+        "window.pickCat=(c,btn)=>{curCat=c;document.querySelectorAll('.pill').forEach(x=>x.classList.toggle('on',x===btn));filt()};"
+        "window.addCmt=(e)=>{e.preventDefault();const n=document.getElementById('cn'),m=document.getElementById('cm'),b=document.getElementById('cl');"
+        "if(!m||!m.value.trim())return;const d=document.createElement('div');d.style.cssText='padding:10px 0;border-top:1px solid var(--line);font-size:13.5px';"
+        "d.innerHTML='<b>'+(n&&n.value.trim()?n.value.trim().replace(/</g,'&lt;'):'访客')+'</b> <span style=\"color:var(--mut);font-size:12px\">刚刚 · 待审核</span><p style=\"margin-top:4px\">'+m.value.trim().replace(/</g,'&lt;')+'</p>';"
+        "b.prepend(d);m.value=''}})();"
+    )
+
+    def _page(page_title, active_nav, body_html):
+        navs = [("/", "首页", "home"), ("/archive.html", "归档", "arch"),
+                ("/tools.html", "工具", "tools"), ("/about.html", "关于", "about")]
+        nav_h = "".join(f'<a href="{u}" class="{"on" if k == active_nav else ""}">{l}</a>' for u, l, k in navs)
+        srch_h = '<div class="srch"><input id="q" type="search" placeholder="搜索文章…"></div>' if active_nav == "home" else ""
+        dom_txt = f" · {_hesc(domain)}" if domain else ""
+        return (
+            f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{_hesc(page_title)}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+            f'<link rel="stylesheet" href="/style.css"></head><body>'
+            f'<header class="hdr"><div class="wrap">'
+            f'<a class="brand" href="/"><i>{avatar_ch}</i>{_hesc(title)}</a>'
+            f'<nav class="nav">{nav_h}</nav>{srch_h}'
+            f'<button class="tbtn" id="tbtn" onclick="toggleTheme()" title="切换明暗主题">🌙</button>'
+            f'</div></header>'
+            f'<main class="wrap">{body_html}</main>'
+            f'<footer><div class="wrap">&copy; {year - 2}–{year} {_hesc(title)}{dom_txt} · 已稳定运行 {run_days} 天</div></footer>'
+            f'<script src="/app.js"></script></body></html>\n'
+        )
+
+    sidebar_html = (
+        "" if single_col else
+        f'<aside class="side">'
+        f'<div class="scard prof">{avatar_svg}<div class="aname">{_hesc(author)}</div>'
+        f'<p class="abio">{_hesc(bio)}</p>'
+        f'<div class="pstats"><div><b>{len(posts)}</b><span>文章</span></div>'
+        f'<div><b>{len(cats)}</b><span>分类</span></div>'
+        f'<div><b>{len(tags)}</b><span>标签</span></div></div></div>'
+        f'<div class="scard"><h3>热门文章</h3><ul class="hlist">'
+        + "".join(f'<li><a href="/{p["slug"]}">{_hesc(p["title"])}</a><span>{p["views"]}</span></li>' for p in hot_posts)
+        + '</ul></div>'
+        f'<div class="scard"><h3>分类目录</h3><ul class="hlist">'
+        + "".join(f'<li><a href="javascript:;" onclick="pickCat(\'{_hesc(k)}\',document.querySelector(\'.pill\'))">{_hesc(k)}</a><span>{v} 篇</span></li>'
+                  for k, v in cats.items())
+        + '</ul></div>'
+        f'<div class="scard"><h3>标签云</h3><div class="tcloud">'
+        + "".join(f'<span># {_hesc(k)}</span>' for k in list(tags.keys())[:16])
+        + '</div></div></aside>'
+    )
+
+    # 1) 首页 index.html
+    pills = '<button class="pill on" onclick="pickCat(\'\',this)">全部</button>' + "".join(
+        f'<button class="pill" onclick="pickCat(\'{_hesc(k)}\',this)">{_hesc(k)} ({v})</button>'
+        for k, v in cats.items()
+    )
+    cards = "".join(
+        f'<article class="post" data-cat="{_hesc(p["cat"])}">'
+        f'<a href="/{p["slug"]}">{_camo_cover_svg(p["id"], c1, c2, p["cat"])}</a>'
+        f'<div class="pb"><h2><a href="/{p["slug"]}">{_hesc(p["title"])}</a></h2>'
+        f'<p>{_hesc(p["summary"])}</p>'
+        f'<div class="pmeta"><span class="catb">{_hesc(p["cat"])}</span>'
+        f'<span>{p["date"]}</span><span>阅读 {p["views"]}</span><span>约 {p["mins"]} 分钟</span></div></div></article>'
+        for p in posts
+    )
+    home_body = (
+        f'<div class="notice"><b>公告</b><span>欢迎来到 {_hesc(title)} —— {_hesc(bio)}</span></div>'
+        f'<div class="layout"><section><div class="pills">{pills}</div>{cards}</section>{sidebar_html}</div>'
+    )
+    files = {
+        "index.html": _page(f"{title} — 个人技术与生活博客", "home", home_body),
         "style.css": css,
+        "app.js": js,
         "favicon.svg": favicon,
-        "robots.txt": robots,
+        "robots.txt": "User-agent: *\nAllow: /\n",
     }
+
+    # 2) 文章详情页 post-1.html .. post-N.html
+    for idx, p in enumerate(posts):
+        body_parts = []
+        for kind, txt in p["body"]:
+            if kind == "h2":
+                body_parts.append(f"<h2>{_hesc(txt)}</h2>")
+            elif kind == "code":
+                body_parts.append(f"<pre><code>{_hesc(txt)}</code></pre>")
+            else:
+                body_parts.append(f"<p>{_hesc(txt)}</p>")
+        prev_p = posts[idx - 1] if idx > 0 else None
+        next_p = posts[idx + 1] if idx + 1 < len(posts) else None
+        nav_cards = (
+            (f'<a href="/{prev_p["slug"]}"><small>← 上一篇</small>{_hesc(prev_p["title"])}</a>' if prev_p else '<div></div>')
+            + (f'<a href="/{next_p["slug"]}"><small>下一篇 →</small>{_hesc(next_p["title"])}</a>' if next_p else '<div></div>')
+        )
+        post_html = (
+            f'<div class="layout"><div><article class="article">'
+            f'<h1>{_hesc(p["title"])}</h1>'
+            f'<div class="ameta"><span class="catb">{_hesc(p["cat"])}</span>'
+            f'<span>发布于 {p["date"]}</span><span>阅读 {p["views"]}</span><span>约 {p["mins"]} 分钟</span>'
+            + "".join(f'<span>#{_hesc(tg)}</span>' for tg in p["tags"])
+            + f'</div>{"".join(body_parts)}<div class="pnav">{nav_cards}</div></article>'
+            f'<section class="cmt"><h3>评论交流</h3><form onsubmit="addCmt(event)">'
+            f'<input id="cn" placeholder="昵称（可选）"><textarea id="cm" rows="3" placeholder="写下你的想法…"></textarea>'
+            f'<button type="submit">发表评论</button></form><div id="cl" style="margin-top:12px"></div></section>'
+            f'</div>{sidebar_html}</div>'
+        )
+        files[p["slug"]] = _page(f'{p["title"]} — {title}', "home", post_html)
+
+    # 3) 归档页 archive.html
+    by_ym = {}
+    for p in posts:
+        by_ym.setdefault(p["ym"], []).append(p)
+    arch_parts = []
+    for ym, lst in by_ym.items():
+        arch_parts.append(f'<div class="arch-m">{ym}</div>')
+        for p in lst:
+            arch_parts.append(
+                f'<div class="arch-item"><time>{p["date"]}</time>'
+                f'<a href="/{p["slug"]}">{_hesc(p["title"])}</a>'
+                f'<span class="catb" style="margin-left:auto">{_hesc(p["cat"])}</span></div>'
+            )
+    arch_body = f'<div class="layout"><article class="article"><h1>文章归档</h1><div class="ameta">共 {len(posts)} 篇文章，按时间倒序排列</div>{"".join(arch_parts)}</article>{sidebar_html}</div>'
+    files["archive.html"] = _page(f"归档 — {title}", "arch", arch_body)
+
+    # 4) 工具页 tools.html
+    tcards = "".join(
+        f'<div class="tcard"><h3>{_hesc(nm)} <span class="catb">{_hesc(ver)}</span></h3>'
+        f'<p>{_hesc(desc)}</p><div class="pmeta"><span>平台：{_hesc(plat)}</span><span>开源免费</span></div></div>'
+        for nm, ver, plat, desc in _CAMO_TOOLS
+    )
+    tools_body = f'<div class="notice"><b>工具箱</b><span>整理了一些平时自用和开源的小工具，简洁无广告。</span></div><div class="tgrid" style="margin-bottom:48px">{tcards}</div>'
+    files["tools.html"] = _page(f"工具 — {title}", "tools", tools_body)
+
+    # 5) 关于页 about.html
+    about_body = (
+        f'<div class="layout"><article class="article"><h1>关于 {_hesc(title)}</h1>'
+        f'<div class="ameta"><span>站长：{_hesc(author)}</span><span>运行天数：{run_days} 天</span></div>'
+        f'<p>{_hesc(bio)}</p>'
+        f'<h2>建站初衷</h2><p>建这个小站的初衷很简单：把平时踩过的坑、读过的好书、写过的小工具整理归档，方便自己随时检索，也希望能帮到路过的朋友。</p>'
+        f'<h2>技术栈与偏好</h2><p>日常主要使用 Linux、Python、Go 与原生 Web 技术，偏爱轻量、可控、少依赖的工程方案。本站为纯静态生成，不加载任何第三方追踪脚本。</p>'
+        f'<h2>联系交流</h2><p>欢迎在各篇文章下方留言讨论，或通过 GitHub 公开仓库提交 Issue 交流。</p>'
+        f'</article>{sidebar_html}</div>'
+    )
+    files["about.html"] = _page(f"关于 — {title}", "about", about_body)
+
+    # 6) sitemap.xml
+    base_u = f"https://{domain}" if domain else ""
+    urls = ["/", "/archive.html", "/tools.html", "/about.html"] + [f"/{p['slug']}" for p in posts]
+    files["sitemap.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        + "".join(f"<url><loc>{_hesc(base_u + u)}</loc></url>" for u in urls)
+        + "</urlset>\n"
+    )
+    return files, {"title": title, "author": author, "posts": len(posts)}
 
 
 def ensure_camo_files(tpl_key="blog", site_title="", domain="", overwrite=False):
     os.makedirs(CAMO_DIR, exist_ok=True)
     idx = f"{CAMO_DIR}/index.html"
     if overwrite or not os.path.exists(idx):
-        for name, content in _render_camo_files(tpl_key, site_title, domain).items():
+        # 清理旧生成的 post-*.html，避免换内容后残留
+        if overwrite:
+            for fn in os.listdir(CAMO_DIR):
+                if fn.endswith((".html", ".css", ".js", ".svg", ".xml")):
+                    try:
+                        os.remove(f"{CAMO_DIR}/{fn}")
+                    except OSError:
+                        pass
+        files, info = _render_camo_files(tpl_key, site_title, domain)
+        for name, content in files.items():
             with open(f"{CAMO_DIR}/{name}", "w", encoding="utf-8") as fh:
                 fh.write(content)
+        return info
+    return None
 
 
 def get_camo_cfg():
@@ -901,8 +1283,12 @@ def get_camo_cfg():
         "domain": c.get("domain", ""),
         "https_port": int(c.get("https_port") or 8443),
         "http_port": int(c.get("http_port") or 8088),
+        "redirect80": bool(c.get("redirect80", True)),
         "template": c.get("template") or "blog",
         "title": c.get("title") or "",
+        "gen_title": c.get("gen_title") or "",
+        "gen_author": c.get("gen_author") or "",
+        "gen_posts": int(c.get("gen_posts") or 0),
         "dir": CAMO_DIR,
     }
 
@@ -932,8 +1318,8 @@ def setup_camo_site(body):
     """部署 / 更新本地伪装网站：
     - 静态站点写入 /etc/sing-box/www（Hysteria2 直接以 file 模式使用，零额外开销）
     - nginx 监听 127.0.0.1:https_port (TLS 1.3 + HTTP/2) 供 Reality 握手转发，
-      以及 127.0.0.1:http_port 供 Trojan/Hysteria2 反代回落；不占用公网 80/443，
-      与 acme.sh 和 sing-box 443 端口零冲突。"""
+      以及 127.0.0.1:http_port 供 Trojan/Hysteria2 反代回落；
+      可选开启 80 端口 301 自动跳转 HTTPS（acme.sh 续期时会自动临时停启 nginx）。"""
     enabled = bool(body.get("enabled", True))
     pc = load_json(PANEL_CFG, {})
     if not enabled:
@@ -952,6 +1338,7 @@ def setup_camo_site(body):
         tpl = "blog"
     title = (body.get("title") or "").strip()[:80]
     domain = (body.get("domain") or "").strip()
+    redirect80 = bool(body.get("redirect80", True))
     try:
         https_port = int(body.get("https_port") or 8443)
         http_port = int(body.get("http_port") or 8088)
@@ -960,9 +1347,9 @@ def setup_camo_site(body):
     if not (1024 <= https_port <= 65535 and 1024 <= http_port <= 65535) or https_port == http_port:
         return False, "本地 HTTPS / HTTP 端口需在 1024-65535 之间且互不相同"
 
-    # 1) 写入静态伪装站（无论是否配域名，Hysteria2 都能立即用）
+    # 1) 自动生成完整多页博客静态文件（留空标题则自动随机生成站点名）
     custom_html = (body.get("custom_html") or "").strip()
-    ensure_camo_files(tpl, title, domain, overwrite=True)
+    gen_info = ensure_camo_files(tpl, title, domain, overwrite=True) or {}
     if custom_html:
         with open(f"{CAMO_DIR}/index.html", "w", encoding="utf-8") as fh:
             fh.write(custom_html)
@@ -994,8 +1381,22 @@ def setup_camo_site(body):
             tls_listen = f"    listen 127.0.0.1:{https_port} ssl;\n    http2 on;"
         else:
             tls_listen = f"    listen 127.0.0.1:{https_port} ssl http2;"
+        redir_block = ""
+        if redirect80:
+            redir_block = (
+                "server {\n"
+                "    listen 80;\n"
+                "    listen [::]:80;\n"
+                f"    server_name {domain};\n"
+                "    server_tokens off;\n"
+                "    access_log off;\n"
+                "    error_log /dev/null crit;\n"
+                "    return 301 https://$host$request_uri;\n"
+                "}\n"
+            )
         conf = (
             "# Auto-generated by sing-box panel (local camouflage site)\n"
+            f"{redir_block}"
             "server {\n"
             f"{tls_listen}\n"
             f"    server_name {domain};\n"
@@ -1033,14 +1434,18 @@ def setup_camo_site(body):
         sh("systemctl enable nginx >/dev/null 2>&1; systemctl restart nginx", 20)
         if not port_alive("127.0.0.1", https_port, 3):
             return False, f"nginx 已启动但 127.0.0.1:{https_port} 未监听，请检查日志"
-        msg_extra = f"（Reality 本地 TLS1.3+H2 目标: 127.0.0.1:{https_port}，Hysteria2 共用静态目录）"
+        msg_extra = f"（站点「{gen_info.get('title', '')}」，Reality 目标 127.0.0.1:{https_port}，Hysteria2 共用）"
     else:
-        msg_extra = "（未选证书域名：Hysteria2 可直接使用静态伪装站；若需 Reality 共用请选择证书域名）"
+        msg_extra = f"（已生成「{gen_info.get('title', '')}」；未选证书域名，仅 Hysteria2 可用）"
 
     pc["camo"] = {
         "enabled": True, "domain": domain,
         "https_port": https_port, "http_port": http_port,
+        "redirect80": redirect80,
         "template": tpl, "title": title,
+        "gen_title": gen_info.get("title", title),
+        "gen_author": gen_info.get("author", ""),
+        "gen_posts": gen_info.get("posts", 0),
     }
     save_json(PANEL_CFG, pc)
     return True, "伪装网站已部署并生效" + msg_extra
@@ -4155,40 +4560,43 @@ async function loadCamo(){const box=$('p-camo');
  const certOpts=`<option value="">不绑定域名（仅 Hysteria2 静态伪装）</option>`
   +CERTS.map(x=>`<option value="${esc(x.domain)}" ${x.domain===c.domain?'selected':''}>${esc(x.domain)}</option>`).join('');
  const tplOpts=(c.templates||[]).map(t=>`<option value="${esc(t.k)}" ${t.k===c.template?'selected':''}>${esc(t.l)}</option>`).join('');
- box.innerHTML=`<div class="note">部署一套本地静态伪装网站，<b>Reality</b> 和 <b>Hysteria2</b> 可直接共用同一站点：<br>
-  · <b>Hysteria2</b>：新建节点时伪装方式选「本地伪装网站」，直接从 <code>${esc(c.dir)}</code> 返回真实网页（HTTP/3）。<br>
-  · <b>Reality / AnyTLS-Reality / Trojan-Reality</b>：绑定证书域名后，nginx 监听 <code>127.0.0.1:${c.https_port}</code>（TLS 1.3 + HTTP/2），不占公网 80/443；新建节点时选「本地伪装网站」，外界访问你域名 443 端口时看到的和 Hysteria2 完全一致！</div>
+ box.innerHTML=`<div class="note">自动生成一套完整的多页个人博客（含首页、文章详情、分类搜索、归档时间线、工具箱、关于页、明暗切换），<b>Reality</b> 和 <b>Hysteria2</b> 可共用同一站点：<br>
+  · 推荐把 <b>VLESS + Reality</b>（TCP 443）与 <b>Hysteria2</b>（UDP 443）同时建在 443 端口，并开启下方「80 端口自动跳转 HTTPS」，浏览器直接输入域名即可正常访问伪装博客。</div>
   <div class="grid2">
    <div class="card"><h3>运行状态 ${c.enabled?'<span class="badge g">已启用</span>':'<span class="badge">未启用</span>'}</h3>
+    <div class="row"><span>当前站点</span><span>${c.gen_title?`<b>${esc(c.gen_title)}</b>${c.gen_author?' · '+esc(c.gen_author):''}${c.gen_posts?' · '+c.gen_posts+' 篇文章':''}`:'<span class="mut">未生成</span>'}</span></div>
     <div class="row"><span>静态目录</span><span><code>${esc(c.dir)}</code> · ${c.has_files?'<b style="color:var(--ok)">已生成</b>':'<span class="mut">未生成</span>'}</span></div>
     <div class="row"><span>绑定域名 (Reality)</span><span>${c.domain?`<b>${esc(c.domain)}</b>`:'<span class="mut">未绑定</span>'}</span></div>
     <div class="row"><span>nginx 状态</span><span>${c.nginx_installed?(c.nginx_active?'<b style="color:var(--ok)">运行中</b>':'<span style="color:var(--warn)">未运行</span>'):'<span class="mut">未安装（启用并选域名时自动安装）</span>'}</span></div>
     <div class="row"><span>本地 TLS 1.3 + H2</span><span>${c.https_ok?`<b style="color:var(--ok)">127.0.0.1:${c.https_port} 正常</b>`:'<span class="mut">未监听</span>'}</span></div>
     <div class="row"><span>本地 HTTP (回落)</span><span>${c.http_ok?`<b style="color:var(--ok)">127.0.0.1:${c.http_port} 正常</b>`:'<span class="mut">未监听</span>'}</span></div>
-    ${c.enabled?`<div class="acts"><button class="btnd" onclick="disableCamo()">停用伪装网站</button></div>`:''}
+    ${c.enabled?`<div class="acts">${c.domain?`<button class="btn2" onclick="window.open('https://${esc(c.domain)}')">打开网站预览</button>`:''}<button class="btnd" onclick="disableCamo()">停用伪装网站</button></div>`:''}
    </div>
    <div class="card"><h3>伪装站配置</h3>
     <label>证书域名 <span class="hint">Reality 共用必选；请先在「证书」页申请</span></label>
     <select id="cm-dom">${certOpts}</select>
     <div class="f2">
-     <div><label>站点模板</label><select id="cm-tpl">${tplOpts}</select></div>
-     <div><label>网站标题 <span class="hint">留空用模板默认</span></label><input id="cm-title" value="${esc(c.title||'')}" placeholder="如 DevNotes"></div>
+     <div><label>站点风格</label><select id="cm-tpl">${tplOpts}</select></div>
+     <div><label>网站标题 <span class="hint">留空自动随机生成</span></label><input id="cm-title" value="${esc(c.title||'')}" placeholder="留空自动生成博客名"></div>
     </div>
     <div class="f2">
      <div><label>本地 HTTPS 端口 <span class="hint">给 Reality 握手</span></label><input id="cm-sp" type="number" value="${c.https_port||8443}"></div>
      <div><label>本地 HTTP 端口 <span class="hint">给 Trojan 回落</span></label><input id="cm-hp" type="number" value="${c.http_port||8088}"></div>
     </div>
-    <details><summary>自定义 index.html（可选，留空用上方模板）</summary><div class="dbody">
+    <label class="chk" style="margin-top:8px"><input type="checkbox" id="cm-r80" ${c.redirect80!==false?'checked':''}><span>80 端口自动跳转 HTTPS</span><i>浏览器直接输入域名自动跳 443，续期证书时会自动让路</i></label>
+    <details><summary>自定义 index.html（可选，留空自动生成完整多页博客）</summary><div class="dbody">
      <textarea id="cm-html" rows="6" placeholder="<!doctype html>..."></textarea>
     </div></details>
-    <div class="acts"><button onclick="saveCamo(this)">保存并部署</button></div>
+    <div class="acts"><button onclick="saveCamo(this,0)">保存并部署</button><button class="btn2" onclick="saveCamo(this,1)">🎲 随机换一套名称与内容</button></div>
    </div>
   </div>`}
-async function saveCamo(b){b.disabled=true;b.textContent='部署中…';
+async function saveCamo(b,rand){b.disabled=true;const old=b.textContent;b.textContent='部署中…';
+ if(rand&&$('cm-title'))$('cm-title').value='';
  const r=await api('/camo','POST',{enabled:true,domain:$('cm-dom').value,template:$('cm-tpl').value,
-  title:$('cm-title').value.trim(),https_port:+$('cm-sp').value||8443,http_port:+$('cm-hp').value||8088,
-  custom_html:$('cm-html')?$('cm-html').value:''});
- b.disabled=false;b.textContent='保存并部署';msg(r.msg,r.ok);if(r.ok)loadCamo()}
+  title:rand?'':$('cm-title').value.trim(),https_port:+$('cm-sp').value||8443,http_port:+$('cm-hp').value||8088,
+  redirect80:$('cm-r80')?$('cm-r80').checked:true,
+  custom_html:rand?'':($('cm-html')?$('cm-html').value:'')});
+ b.disabled=false;b.textContent=old;msg(r.msg,r.ok);if(r.ok)loadCamo()}
 async function disableCamo(){if(!confirm('停用本地伪装网站？使用本地伪装的 Reality 节点需改回外部网站模式。'))return;
  const r=await api('/camo','POST',{enabled:false});msg(r.msg,r.ok);if(r.ok)loadCamo()}
 

@@ -3144,12 +3144,28 @@ ACCT_CHAINS = (("SBP_IN", "INPUT", "--dport"), ("SBP_OUT", "OUTPUT", "--sport"))
 _ACCT_RE = re.compile(r"^\s*\d+\s+(\d+)\s+.*?\b(tcp|udp)\b.*?\b(dpt|spt):(\d+)")
 
 
+_UDP_ONLY_TYPES = {"hysteria2", "hysteria", "tuic"}
+_TCP_ONLY_TYPES = {"vless", "vmess", "trojan", "anytls", "naive", "shadowtls", "http", "redirect"}
+
+
 def acct_ports(c):
+    """返回 {(tcp/udp, port): tag}，使 TCP 443(Reality) 与 UDP 443(Hysteria2) 共用端口时各自独立精确计数"""
     out = {}
     for ib in c.get("inbounds", []):
         p = ib.get("listen_port")
-        if p and ib.get("listen") not in ("127.0.0.1", "::1", "localhost"):
-            out[int(p)] = ib.get("tag")
+        if not p or ib.get("listen") in ("127.0.0.1", "::1", "localhost"):
+            continue
+        tp = ib.get("type", "")
+        if tp in _UDP_ONLY_TYPES:
+            nets = ("udp",)
+        elif tp in _TCP_ONLY_TYPES:
+            nets = ("tcp",)
+        elif ib.get("network") in ("tcp", "udp"):
+            nets = (ib["network"],)
+        else:
+            nets = ("tcp", "udp")
+        for pr in nets:
+            out[(pr, int(p))] = ib.get("tag")
     return out
 
 
@@ -3158,7 +3174,7 @@ def acct_tools():
 
 
 def acct_read(tools):
-    """返回 {端口: [入字节, 出字节]}；一条计数链都读不到时返回 None"""
+    """返回 {(tcp/udp, 端口): [入字节, 出字节]}；一条计数链都读不到时返回 None"""
     res, readable = {}, False
     for ipt in tools:
         for ch, _, _ in ACCT_CHAINS:
@@ -3169,7 +3185,7 @@ def acct_read(tools):
             for ln in o.splitlines():
                 mm = _ACCT_RE.match(ln)
                 if mm:
-                    r = res.setdefault(int(mm.group(4)), [0, 0])
+                    r = res.setdefault((mm.group(2), int(mm.group(4))), [0, 0])
                     r[0 if ch == "SBP_IN" else 1] += int(mm.group(1))
     return res if readable else None
 
@@ -3181,7 +3197,7 @@ def acct_setup(tools, ports):
             cmds += [f"{ipt} -w -N {ch} 2>/dev/null",
                      f"{ipt} -w -C {hook} -j {ch} 2>/dev/null || {ipt} -w -I {hook} 1 -j {ch}",
                      f"{ipt} -w -F {ch}"]
-            cmds += [f"{ipt} -w -A {ch} -p {pr} {k} {p}" for p in sorted(ports) for pr in ("tcp", "udp")]
+            cmds += [f"{ipt} -w -A {ch} -p {pr} {k} {p}" for pr, p in sorted(ports)]
     c, _, e = sh("; ".join(cmds) + "; true", 30)
     return c == 0
 
@@ -3189,19 +3205,21 @@ def acct_setup(tools, ports):
 def acct_credit(cur, ports, dt):
     """把计数器增量记到对应节点上，返回各节点的实时速率"""
     rates = {}
-    for port, (bi, bo) in cur.items():
-        tag = ports.get(port)
+    for key, (bi, bo) in cur.items():
+        tag = ports.get(key)
         if not tag:
             continue
-        pi, po = ACCT["prev"].get(port, (0, 0))
+        pi, po = ACCT["prev"].get(key, (0, 0))
         di = bi - pi if bi >= pi else bi          # 计数器被清零过：本次读数就是增量
         do = bo - po if bo >= po else bo
         t = STATS["totals"].setdefault(tag, {"up": 0, "down": 0})
         t["up"] += di                              # 进服务器 = 用户上传
         t["down"] += do                            # 出服务器 = 用户下载
         if dt:
-            rates[tag] = {"up_rate": di / dt, "down_rate": do / dt}
-    ACCT["prev"] = {p: tuple(v) for p, v in cur.items()}
+            rt = rates.setdefault(tag, {"up_rate": 0.0, "down_rate": 0.0})
+            rt["up_rate"] += di / dt
+            rt["down_rate"] += do / dt
+    ACCT["prev"] = {k: tuple(v) for k, v in cur.items()}
     return rates
 
 
@@ -3776,11 +3794,10 @@ details[open] summary::before{transform:rotate(90deg)}
 @keyframes fade{from{opacity:0}to{opacity:1}}
 .mbox{background:var(--card);border:1px solid var(--line2);border-radius:16px;
  padding:22px 24px;max-width:560px;width:100%;max-height:92vh;overflow-y:auto;
- box-shadow:var(--sh);animation:pop .2s cubic-bezier(.2,.9,.3,1.2);
- overscroll-behavior:contain;scrollbar-gutter:stable;transform:translateZ(0);contain:paint}
+ box-shadow:var(--sh);overscroll-behavior:contain;scrollbar-gutter:stable}
+.modal.show .mbox{animation:pop .16s ease-out}
 .mbox.wide{max-width:780px}
-.mbox.scrolling *{pointer-events:none}
-@keyframes pop{from{transform:translateY(12px) scale(.98);opacity:0}}
+@keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .mbox h2{font-size:16.5px;font-weight:650;margin-bottom:4px}
 .toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);
  background:var(--card2);border:1px solid var(--line2);padding:11px 20px;
@@ -4668,8 +4685,6 @@ async function toggleStats(on){if(!on&&!confirm('关闭后首页不再显示节�
  const r=await api('/stats-toggle','POST',{on:!!on});msg(r.msg,r.ok);loadSet()}
 
 // ── 弹窗通用行为 ──
-(function(){let t=null;document.addEventListener('scroll',e=>{const el=e.target;if(!el||el.nodeType!==1||el.id!=='mbox')return;
- el.classList.add('scrolling');clearTimeout(t);t=setTimeout(()=>el.classList.remove('scrolling'),120)},true)})();
 (function(){const md=$('modal');new MutationObserver(()=>{const open=md.classList.contains('show');
  document.body.classList.toggle('mopen',open);const bx=$('mbox');if(open&&bx)bx.scrollTop=0}).observe(md,{attributes:true,attributeFilter:['class']})})();
 let _mdOnMask=false;

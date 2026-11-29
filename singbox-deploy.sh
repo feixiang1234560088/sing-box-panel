@@ -146,6 +146,18 @@ EOF
     ok "已应用 BBR + 网络调优"
 }
 
+limit_journald() {
+    mkdir -p /etc/systemd/journald.conf.d
+    cat > /etc/systemd/journald.conf.d/limit.conf <<'EOF'
+[Journal]
+SystemMaxUse=50M
+RuntimeMaxUse=20M
+EOF
+    systemctl restart systemd-journald >/dev/null 2>&1
+    journalctl --vacuum-size=50M >/dev/null 2>&1
+    ok "已限制系统日志上限 (硬盘 50M / 内存 20M)"
+}
+
 show_sysctl() {
     echo
     echo -e "  ${BOLD}当前生效值${NC}"
@@ -1133,6 +1145,7 @@ main() {
         init_config
         setup_service
         tune_sysctl
+        limit_journald
         systemctl start sing-box
         rebuild_sub
         setup_sub_service "$SUB_PORT"

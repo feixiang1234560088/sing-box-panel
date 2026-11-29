@@ -1509,7 +1509,7 @@ PROTOCOLS = {
         ],
     },
     "anytls": {
-        "label": "AnyTLS + TLS", "needs_cert": True,
+        "label": "AnyTLS", "needs_cert": True,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-anytls"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
@@ -1518,54 +1518,34 @@ PROTOCOLS = {
         ],
     },
     "anytls-reality": {
-        "label": "AnyTLS + Reality", "needs_cert": False,
+        "label": "AnyTLS + Reality (推荐 sing-box 客户端)", "needs_cert": False,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-anytls-reality"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
             {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
             {"k": "camo_mode", "l": "伪装模式", "t": "select",
-             "opts": ["偷取外部网站 (免证书)", "本地伪装网站 (与Hysteria2共用)"],
-             "d": "偷取外部网站 (免证书)"},
-            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效)", "t": "dest", "d": "www.nvidia.com"},
+             "opts": ["本地伪装网站 (推荐，与Hysteria2共用)", "偷取外部网站 (免证书)"],
+             "d": "本地伪装网站 (推荐，与Hysteria2共用)"},
+            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效，建议先扫描)", "t": "dest", "d": "www.nvidia.com"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
             {"k": "regen", "l": "Reality 密钥", "t": "select",
              "opts": ["保持现有密钥（编辑时推荐）", "重新生成密钥对"],
              "d": "保持现有密钥（编辑时推荐）"},
-            {"k": "sid_count", "l": "Short ID 数量", "t": "select",
+            {"k": "sid_count", "l": "Short ID 数量 (多个更难被特征匹配)", "t": "select",
              "opts": ["8", "5", "3", "1"], "d": "8"},
-            {"k": "maxdiff", "l": "最大时间差 (防重放攻击)", "t": "select",
+            {"k": "maxdiff", "l": "最大时间差 (防重放攻击，推荐 1m)", "t": "select",
              "opts": ["1m", "5m", "1h", "0"], "d": "1m"},
         ],
     },
     "trojan": {
-        "label": "Trojan + TLS", "needs_cert": True,
+        "label": "Trojan", "needs_cert": True,
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-trojan"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
             {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
             {"k": "cert", "l": "证书域名", "t": "cert"},
             {"k": "use_fallback", "l": "回落到本地伪装网站 (抗主动探测)", "t": "bool", "d": "1",
-             "h": "启用本地伪装网站后，非 Trojan 流量自动回落显示正常网页"},
-        ],
-    },
-    "trojan-reality": {
-        "label": "Trojan + Reality", "needs_cert": False,
-        "fields": [
-            {"k": "name", "l": "节点名称", "t": "text", "d": "节点-trojan-reality"},
-            {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
-            {"k": "camo_mode", "l": "伪装模式", "t": "select",
-             "opts": ["偷取外部网站 (免证书)", "本地伪装网站 (与Hysteria2共用)"],
-             "d": "偷取外部网站 (免证书)"},
-            {"k": "dest", "l": "偷取目标 (仅外部网站模式生效)", "t": "dest", "d": "www.nvidia.com"},
-            {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
-            {"k": "regen", "l": "Reality 密钥", "t": "select",
-             "opts": ["保持现有密钥（编辑时推荐）", "重新生成密钥对"],
-             "d": "保持现有密钥（编辑时推荐）"},
-            {"k": "sid_count", "l": "Short ID 数量", "t": "select",
-             "opts": ["8", "5", "3", "1"], "d": "8"},
-            {"k": "maxdiff", "l": "最大时间差 (防重放攻击)", "t": "select",
-             "opts": ["1m", "5m", "1h", "0"], "d": "1m"},
+             "h": "启用本地伪装网站后，非 Trojan 流量自动回落显示正常网页（仅原始 TCP 生效）"},
         ],
     },
     "tuic": {
@@ -1673,7 +1653,7 @@ PROTOCOLS = {
         "fields": [
             {"k": "name", "l": "节点名称", "t": "text", "d": "节点-socks"},
             {"k": "port", "l": "监听端口", "t": "number", "auto": "port"},
-            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "auto": "user"},
+            {"k": "user", "l": "用户名 (留空=无认证)", "t": "text", "d": "user"},
             {"k": "password", "l": "密码", "t": "text", "auto": "pass"},
             {"k": "server", "l": "客户端连接地址", "t": "text", "auto": "ip"},
         ],
@@ -1713,6 +1693,14 @@ PROTOCOLS = {
             {"k": "mtu", "l": "MTU", "t": "number", "d": "9000"},
             {"k": "stack", "l": "协议栈", "t": "select", "opts": ["system", "gvisor", "mixed"], "d": "system"},
             {"k": "auto_route", "l": "自动配置路由 (auto_route)", "t": "bool", "d": "1"},
+        ],
+    },
+    "cloudflared": {
+        "label": "Cloudflared (CF Tunnel)", "needs_cert": False,
+        "fields": [
+            {"k": "name", "l": "节点名称", "t": "text", "d": "隧道-cloudflared"},
+            {"k": "token", "l": "Cloudflare Tunnel Token", "t": "text", "d": ""},
+            {"k": "ha", "l": "高可用连接数 (ha_connections)", "t": "number", "d": "4"},
         ],
     },
 }
@@ -1787,7 +1775,6 @@ _ADV_MAP = {
     "vless-tls":      ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
     "vmess":          ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
     "trojan":         ADV_TCP + ADV_MUX + ADV_TLS + TRANSPORTS,         # 纯 TCP
-    "trojan-reality": ADV_TCP + ADV_MUX,                                # 纯 TCP；Reality 自管 TLS
     "anytls":         ADV_TCP + ADV_TLS,                                # 纯 TCP；自带复用，不支持 mux/transport
     "anytls-reality": ADV_TCP,                                          # 纯 TCP；自带复用 + Reality 自管 TLS
     "naive":          ADV_TCP + ADV_TLS_MIN,                            # 纯 TCP；不可改 ALPN
@@ -1801,6 +1788,7 @@ _ADV_MAP = {
     "redirect":       ADV_TCP,                                          # 纯 TCP
     "tproxy":         ADV_TCP + ADV_UDP,                                # TCP + UDP
     "tun":            [],                                               # 虚拟网卡，无端口监听级选项
+    "cloudflared":    [],                                               # CF Tunnel，无端口监听级选项
 }
 for _p, _a in _ADV_MAP.items():
     PROTOCOLS[_p]["adv"] = _a
@@ -1899,9 +1887,10 @@ def apply_advanced(ib, uri, proto, f):
             ib["transport"] = tr
 
         if kind:
-            # vision 流控与非 TCP 传输互斥
+            # vision 流控与 Trojan fallback 均与非 TCP 传输互斥
             for u in ib.get("users", []):
                 u.pop("flow", None)
+            ib.pop("fallback", None)
             if uri.startswith("vmess://"):
                 try:
                     vm = json.loads(base64.b64decode(uri[8:] + "==").decode())
@@ -1960,7 +1949,7 @@ def _build_reality_tls(f):
 
 def build_inbound(proto, f, tag):
     """返回 (inbound, share_uri)"""
-    port = int(f["port"]) if proto != "tun" else 0
+    port = int(f["port"]) if proto not in ("tun", "cloudflared") else 0
     name = f.get("name") or tag
     cert = (f.get("cert") or "").strip()
     cp, kp, domain = "", "", ""
@@ -2032,16 +2021,16 @@ def build_inbound(proto, f, tag):
 
     elif proto == "anytls":
         ib = {"type": "anytls", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"password": f["password"]}],
+              "users": [{"name": "default", "password": f["password"]}],
               "tls": {"enabled": True, "certificate_path": cp, "key_path": kp}}
-        uri = f"anytls://{uenc(f['password'])}@{domain}:{port}?security=tls&sni={domain}&insecure=0#{uenc(name)}"
+        uri = f"anytls://{uenc(f['password'])}@{domain}:{port}/?sni={domain}&insecure=0#{uenc(name)}"
 
     elif proto == "anytls-reality":
         tls_obj, pub, sid, sni = _build_reality_tls(f)
         srv = (f.get("server") or "").strip() or (sni if str(f.get("camo_mode", "")).startswith("本地") else public_ip())
         ib = {"type": "anytls", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"password": f["password"]}], "tls": tls_obj}
-        uri = (f"anytls://{uenc(f['password'])}@{srv}:{port}?security=reality"
+              "users": [{"name": "default", "password": f["password"]}], "tls": tls_obj}
+        uri = (f"anytls://{uenc(f['password'])}@{srv}:{port}/?security=reality"
                f"&sni={sni}&fp=chrome&pbk={pub}&sid={sid}#{uenc(name)}")
 
     elif proto == "trojan":
@@ -2053,14 +2042,6 @@ def build_inbound(proto, f, tag):
             if camo["enabled"] and camo["http_port"]:
                 ib["fallback"] = {"server": "127.0.0.1", "server_port": camo["http_port"]}
         uri = f"trojan://{uenc(f['password'])}@{domain}:{port}?security=tls&sni={domain}&type=tcp&fp=chrome#{uenc(name)}"
-
-    elif proto == "trojan-reality":
-        tls_obj, pub, sid, sni = _build_reality_tls(f)
-        srv = (f.get("server") or "").strip() or (sni if str(f.get("camo_mode", "")).startswith("本地") else public_ip())
-        ib = {"type": "trojan", "tag": tag, "listen": "::", "listen_port": port,
-              "users": [{"password": f["password"]}], "tls": tls_obj}
-        uri = (f"trojan://{uenc(f['password'])}@{srv}:{port}?security=reality"
-               f"&sni={sni}&fp=chrome&pbk={pub}&sid={sid}&type=tcp#{uenc(name)}")
 
     elif proto == "tuic":
         ib = {"type": "tuic", "tag": tag, "listen": "::", "listen_port": port,
@@ -2124,8 +2105,11 @@ def build_inbound(proto, f, tag):
     elif proto == "snell":
         srv = f["server"]
         ver = int(f.get("ver") or 6)
+        psk = (f.get("psk") or "").strip()
+        if ver == 6 and len(psk) < 12:
+            raise ValueError("Snell v6 的 PSK 密钥至少需要 12 位")
         ib = {"type": "snell", "tag": tag, "listen": "::", "listen_port": port,
-              "version": ver, "psk": f["psk"]}
+              "version": ver, "psk": psk}
         ob = (f.get("obfs") or "").strip()
         q = ""
         if ver == 6 and ob in ("default", "unshaped"):
@@ -2134,7 +2118,7 @@ def build_inbound(proto, f, tag):
             ib["obfs_mode"] = ob
             if ob == "http":
                 q = "&obfs=http"
-        uri = f"snell://{uenc(f['psk'])}@{srv}:{port}?version={ver}{q}#{uenc(name)}"
+        uri = f"snell://{uenc(psk)}@{srv}:{port}?version={ver}{q}#{uenc(name)}"
 
     elif proto == "direct":
         ib = {"type": "direct", "tag": tag, "listen": "::", "listen_port": port}
@@ -2182,7 +2166,18 @@ def build_inbound(proto, f, tag):
             uri = f"socks5://{srv}:{port}#{uenc(name)}"
 
     elif proto == "shadowsocks":
-        method, pw, srv = f["method"], f["password"], f["server"]
+        method, pw, srv = f["method"], (f.get("password") or "").strip(), f["server"]
+        # 2022-blake3 系列对密钥字节数有严格要求：aes-128 为 16 字节，aes-256 / chacha20 为 32 字节
+        need_len = 16 if method == "2022-blake3-aes-128-gcm" else (
+            32 if method in ("2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305") else 0)
+        if need_len:
+            try:
+                raw_k = base64.b64decode(pw, validate=True)
+            except Exception:
+                raw_k = b""
+            if len(raw_k) != need_len:
+                pw = base64.b64encode(secrets.token_bytes(need_len)).decode()
+                f["password"] = pw
         ib = {"type": "shadowsocks", "tag": tag, "listen": "::", "listen_port": port,
               "method": method, "password": pw}
         uri = f"ss://{b64(method + ':' + pw)}@{srv}:{port}#{uenc(name)}"
@@ -2206,6 +2201,14 @@ def build_inbound(proto, f, tag):
               "mtu": int(f.get("mtu") or 9000),
               "stack": f.get("stack") or "system",
               "auto_route": _bl(f, "auto_route")}
+        uri = ""
+
+    elif proto == "cloudflared":
+        tok = (f.get("token") or "").strip()
+        if not tok:
+            raise ValueError("请填写 Cloudflare Tunnel Token")
+        ib = {"type": "cloudflared", "tag": tag, "token": tok,
+              "ha_connections": max(1, int(f.get("ha") or 4))}
         uri = ""
     else:
         raise ValueError("不支持的协议")
@@ -2939,7 +2942,7 @@ def inbound_to_fields(ib, proto, info):
             f["masq_type"] = "本地伪装网站(推荐，与Reality共用)"
         mm = re.search(r"mport=([0-9\-]+)", uri)
         f["hop"] = mm.group(1) if mm else ""
-    elif proto in ("vless", "anytls-reality", "trojan-reality"):
+    elif proto in ("vless", "anytls-reality"):
         if proto == "vless":
             f["uuid"] = u0.get("uuid", "")
             f["flow"] = ("xtls-rprx-vision (推荐，性能最好)" if u0.get("flow") else "无")
@@ -2948,7 +2951,7 @@ def inbound_to_fields(ib, proto, info):
         _r = (tls.get("reality") or {})
         _hs = (_r.get("handshake") or {}).get("server", "")
         if _hs == "127.0.0.1":
-            f["camo_mode"] = "本地伪装网站 (与Hysteria2共用)"
+            f["camo_mode"] = "本地伪装网站 (推荐，与Hysteria2共用)" if proto == "anytls-reality" else "本地伪装网站 (与Hysteria2共用)"
             f["dest"] = "www.nvidia.com"
         else:
             f["camo_mode"] = "偷取外部网站 (免证书)"
@@ -2999,6 +3002,9 @@ def inbound_to_fields(ib, proto, info):
         f["mtu"] = str(ib.get("mtu", 9000))
         f["stack"] = ib.get("stack", "system")
         f["auto_route"] = "1" if ib.get("auto_route") else "0"
+    elif proto == "cloudflared":
+        f["token"] = ib.get("token", "")
+        f["ha"] = str(ib.get("ha_connections", 4))
     elif proto in ("socks", "mixed", "http"):
         f["user"] = u0.get("username", "")
         f["password"] = u0.get("password", "")
@@ -3049,8 +3055,6 @@ def guess_proto(ib):
         return "vless" if is_reality else "vless-tls"
     if t == "anytls" and is_reality:
         return "anytls-reality"
-    if t == "trojan" and is_reality:
-        return "trojan-reality"
     return t if t in PROTOCOLS else ""
 
 
@@ -3074,7 +3078,7 @@ def api_edit_inbound(tag, body):
     except Exception as e:
         return False, f"生成失败: {e}"
     # Reality：默认沿用原密钥；选了「重新生成」或 dest/sni 变了才换新的
-    if proto in ("vless", "anytls-reality", "trojan-reality"):
+    if proto in ("vless", "anytls-reality"):
         oldr = ((old.get("tls") or {}).get("reality") or {})
         newr = ((ib.get("tls") or {}).get("reality") or {})
         same_dest = (old.get("tls") or {}).get("server_name") == (ib.get("tls") or {}).get("server_name")
@@ -3579,30 +3583,37 @@ def acct_tools():
 
 
 def acct_read(tools):
-    """返回 {(tcp/udp, 端口): [入字节, 出字节]}；一条计数链都读不到时返回 None"""
-    res, readable = {}, False
+    """返回 (res, status)：
+    - 只有当所有 (ipt, chain) 全部读取成功时才返回 (res, "ok")；
+    - 任意一条链确实不存在时返回 (None, "missing") 触发重建；
+    - 出现超时/锁竞争等瞬时失败时返回 (None, "error")，绝不返回残缺的 0 值，
+      避免把 prev 冲成 0 后在下一轮把整条链的历史累计值重复加一遍！"""
+    res = {}
     for ipt in tools:
         for ch, _, _ in ACCT_CHAINS:
-            c, o, _ = sh(f"{ipt} -w -nvxL {ch} 2>/dev/null", 10)
+            c, o, e = sh(f"{ipt} -w 5 -nvxL {ch}", 10)
             if c != 0 or f"Chain {ch}" not in o:
-                continue
-            readable = True
+                low = (e or o or "").lower()
+                if "no chain" in low or "does not exist" in low:
+                    return None, "missing"
+                return None, "error"
             for ln in o.splitlines():
                 mm = _ACCT_RE.match(ln)
                 if mm:
                     r = res.setdefault((mm.group(2), int(mm.group(4))), [0, 0])
                     r[0 if ch == "SBP_IN" else 1] += int(mm.group(1))
-    return res if readable else None
+    return res, "ok"
 
 
 def acct_setup(tools, ports):
     cmds = []
     for ipt in tools:
         for ch, hook, k in ACCT_CHAINS:
-            cmds += [f"{ipt} -w -N {ch} 2>/dev/null",
-                     f"{ipt} -w -C {hook} -j {ch} 2>/dev/null || {ipt} -w -I {hook} 1 -j {ch}",
-                     f"{ipt} -w -F {ch}"]
-            cmds += [f"{ipt} -w -A {ch} -p {pr} {k} {p}" for pr, p in sorted(ports)]
+            lo = "! -i lo" if ch == "SBP_IN" else "! -o lo"
+            cmds += [f"{ipt} -w 5 -N {ch} 2>/dev/null",
+                     f"{ipt} -w 5 -C {hook} -j {ch} 2>/dev/null || {ipt} -w 5 -I {hook} 1 -j {ch}",
+                     f"{ipt} -w 5 -F {ch}"]
+            cmds += [f"{ipt} -w 5 -A {ch} {lo} -p {pr} {k} {p}" for pr, p in sorted(ports)]
     c, _, e = sh("; ".join(cmds) + "; true", 30)
     return c == 0
 
@@ -3640,25 +3651,28 @@ def acct_poll():
     dt = now - ACCT["t"] if ACCT["t"] else 0
     if ports != ACCT["ports"]:
         if ACCT["ports"]:
-            old = acct_read(tools)
+            old, st0 = acct_read(tools)
             if old is not None:
                 acct_credit(old, ACCT["ports"], 0)            # 换规则前先把旧计数记账
         acct_setup(tools, ports)
-        # 命令串末尾是 `; true`，退出码说明不了什么 —— 以能否读到计数链为准
-        if acct_read(tools) is None:
+        cur0, st1 = acct_read(tools)
+        if st1 != "ok":
             ACCT.update(ok=False, ports=None, err="iptables 计数链创建失败（可能只有 nftables 或权限不足）")
             return None
-        ACCT.update(ports=ports, prev={}, t=now)
+        ACCT.update(ok=True, err="", ports=ports, prev={k: tuple(v) for k, v in cur0.items()}, t=now)
         return {}
     # ufw / firewalld 重载时可能把跳转规则冲掉，计数链还在但不再有包经过 —— 定期补回
     ACCT["n"] = ACCT.get("n", 0) + 1
     if ACCT["n"] % 20 == 0:
-        sh("; ".join(f"{ipt} -w -C {hook} -j {ch} 2>/dev/null || {ipt} -w -I {hook} 1 -j {ch}"
+        sh("; ".join(f"{ipt} -w 5 -C {hook} -j {ch} 2>/dev/null || {ipt} -w 5 -I {hook} 1 -j {ch}"
                      for ipt in tools for ch, hook, _ in ACCT_CHAINS) + "; true", 15)
-    cur = acct_read(tools)
-    if cur is None:
+    cur, st = acct_read(tools)
+    if st == "missing":
         # 计数链被外部删掉了（如 iptables -F）：下一轮重建
         ACCT.update(ok=False, ports=None, err="计数链丢失，正在重建")
+        return None
+    if st != "ok":
+        # 瞬时读取失败（如超时/锁忙）：跳过本轮，不动 prev，绝不误清零导致翻倍计费
         return None
     rates = acct_credit(cur, ports, dt)
     ACCT.update(t=now, ok=True, err="")
@@ -4467,6 +4481,7 @@ async function fillNode(proto,gv,uri){const spec=PROTOS[proto];
  const b=buildNodeBody(proto,gv,uri);
  $('fs').innerHTML=b.fs;$('fa').innerHTML=b.fa;$('furi').innerHTML=b.furi;
  bindDynamicFields(proto)}
+let _LAST_AF={};
 function bindDynamicFields(proto){
  const cm=$('f-camo_mode');
  if(cm){const sync=()=>{const loc=cm.value.startsWith('本地');
@@ -4480,10 +4495,20 @@ function bindDynamicFields(proto){
  if(fl){const sync=()=>{const vis=!fl.value.startsWith('无');
    const mx=$('f-mux');if(mx){mx.disabled=vis;if(vis)mx.checked=false}};
   fl.onchange=sync;sync()}
+ const sm=$('f-method');
+ if(proto==='shadowsocks'&&sm){sm.onchange=()=>{const pw=$('f-password');if(!pw)return;
+   if(sm.value==='2022-blake3-aes-256-gcm'||sm.value==='2022-blake3-chacha20-poly1305'){if(_LAST_AF.sspass32)pw.value=_LAST_AF.sspass32}
+   else if(sm.value==='2022-blake3-aes-128-gcm'){if(_LAST_AF.sspass)pw.value=_LAST_AF.sspass}}}
+ const sv=$('f-ver');
+ if(proto==='snell'&&sv){const sync=()=>{const ob=$('f-obfs');if(!ob)return;
+   const opts=sv.value==='5'?['none','http']:['default','unshaped'];
+   const cur=ob.value;ob.innerHTML=opts.map(o=>`<option ${o===cur?'selected':''}>${o}</option>`).join('')};
+  sv.onchange=sync;sync()}
 }
 async function newNode(){const ks=Object.keys(PROTOS),p0=ks[0],spec=PROTOS[p0];
  const opts=Object.entries(PROTOS).map(([k,v])=>`<option value="${k}">${esc(v.label)}</option>`).join('');
  const [a]=await Promise.all([api('/autofill'),ensureCerts(spec)]);
+ _LAST_AF=a||{};
  const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
  const nameVal=(spec.fields.find(f=>f.k==='name')||{}).d||'';
  const b=buildNodeBody(p0,gv,'');
@@ -4494,6 +4519,7 @@ async function newNode(){const ks=Object.keys(PROTOS),p0=ks[0],spec=PROTOS[p0];
  bindDynamicFields(p0)}
 async function renderF(){const p=$('proto').value,spec=PROTOS[p];
  const [a]=await Promise.all([api('/autofill'),ensureCerts(spec)]);
+ _LAST_AF=a||{};
  const gv=f=>f.auto?(a[f.auto]||''):(f.d||'');
  $('f-name').value=(spec.fields.find(f=>f.k==='name')||{}).d||'';
  await fillNode(p,gv,'')}
@@ -5387,6 +5413,7 @@ class Handler(QuietMixin, BaseHTTPRequestHandler):
                 return self._send(200, {"port": rand_port(), "uuid": gen_uuid(),
                                         "pass": secrets.token_urlsafe(12),
                                         "sspass": base64.b64encode(secrets.token_bytes(16)).decode(),
+                                        "sspass32": base64.b64encode(secrets.token_bytes(32)).decode(),
                                         "ip": addr, "rawip": public_ip()})
             if p == "/api/sub":
                 tok = rebuild_sub()
